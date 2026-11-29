@@ -30,3 +30,9 @@ models/
 *.m4a
 *.wav
 !tests/fixtures/*
+
+# Cookies (YouTube-Login-Session – niemals committen)
+cookies*.txt
+
+# macOS
+.DS_Store

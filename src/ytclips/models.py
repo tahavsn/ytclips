@@ -50,6 +50,7 @@ class ClipCandidate(BaseModel):
     hook: str = ""
     reason: str = ""
     score: float = 0.0
+    topic: str = ""  # Thema des Abschnitts (vor allem im Auto-Modus)
 
     @property
     def duration(self) -> float:
@@ -66,5 +67,6 @@ class ClipResult(BaseModel):
     hook: str
     reason: str
     score: float
+    topic: str = ""
     subtitle_file: str
     crop_mode: str

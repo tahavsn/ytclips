@@ -74,16 +74,26 @@ def run(
         log.info("Übersetzung deaktiviert – Untertitel in Originalsprache (%s).", transcript.language)
 
     # 4. Clip-Auswahl (auf dem Original-Transkript, das ist präziser)
-    s_name = f"selection_{selector}_{fingerprint(transcript.model_dump(), settings.clips.model_dump(), settings.llm.model)}.json"
+    #    Titel und Hook entstehen direkt in der Untertitelsprache, weil der Titel als
+    #    Überschrift ins Video eingeblendet wird.
+    title_language = subtitle_transcript.language
+    s_name = (
+        f"selection_{selector}_"
+        f"{fingerprint(transcript.model_dump(), settings.clips.model_dump(), settings.llm.model, title_language, select.PROMPT_VERSION)}.json"
+    )
     cached_sel = cache.load(s_name, Selection)
     if cached_sel is not None:
         clips = cached_sel.clips
     else:
         if selector == "heuristic":
             log.info("Wähle Clips per Heuristik (offline).")
-            clips = select.parse_selection(select.heuristic_selection(transcript, settings.clips), transcript, settings.clips)
+            clip_cfg = settings.clips
+            if clip_cfg.is_auto:
+                # Die Heuristik kennt keine Themen – Anzahl grob aus der Videolänge schätzen
+                clip_cfg = clip_cfg.model_copy(update={"count": select.heuristic_auto_count(transcript)})
+            clips = select.parse_selection(select.heuristic_selection(transcript, clip_cfg), transcript, clip_cfg)
         else:
-            clips = select.select_clips(transcript, settings)
+            clips = select.select_clips(transcript, settings, title_language=title_language)
         cache.save(s_name, Selection(clips=clips))
 
     # 5–7. Crop, Untertitel, Export
@@ -98,7 +108,8 @@ def run(
                               settings.cache_dir)
         words = subtitles.clip_words(subtitle_transcript, clip.start, clip.end)
         ass_path = subtitles.write_ass(out_dir / f"{stem}.ass", words, settings.subtitles,
-                                       settings.export.width, settings.export.height, clip.duration)
+                                       settings.export.width, settings.export.height, clip.duration,
+                                       title=clip.title, hook=settings.hook_title)
         mp4 = export.render_clip(video.path, out_dir / f"{stem}.mp4", clip.start, clip.end, plan, ass_path,
                                  settings.export, settings.subtitles, info["has_audio"])
         results.append(
@@ -112,6 +123,7 @@ def run(
                 hook=clip.hook,
                 reason=clip.reason,
                 score=clip.score,
+                topic=clip.topic,
                 subtitle_file=ass_path.name,
                 crop_mode=plan.mode,
             )
@@ -124,6 +136,7 @@ def run(
         "source_language": transcript.language,
         "subtitle_language": subtitle_transcript.language,
         "selector": selector,
+        "mode": "auto" if settings.clips.is_auto else "fixed",
         "model": settings.llm.model if selector == "claude" else None,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "clips": [r.model_dump() for r in results],

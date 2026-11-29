@@ -130,3 +130,77 @@ def test_heuristic_produces_valid_clips(transcript):
     clips = parse_selection(heuristic_selection(transcript, CFG), transcript, CFG)
     assert 1 <= len(clips) <= CFG.count
     assert all(CFG.min_seconds * 0.8 <= c.duration <= CFG.max_seconds + 1 for c in clips)
+
+
+# --------------------------------------------------------------------------- Auto-Modus
+
+from ytclips import select as select_mod  # noqa: E402
+from ytclips.config import Settings  # noqa: E402
+from ytclips.models import Transcript  # noqa: E402
+from ytclips.select import split_chunks  # noqa: E402
+
+AUTO = ClipConfig(count="auto", min_seconds=30, max_seconds=60)
+
+
+def long_transcript(minutes: float) -> Transcript:
+    n = int(minutes * 60 / 5)
+    segs = [make_segment(f"Satz Nummer {i} ist hier zu Ende.", i * 5.0, step=0.5) for i in range(n)]
+    return Transcript(language="en", duration=n * 5.0, segments=segs)
+
+
+def test_auto_mode_keeps_all_clips_in_chronological_order(transcript):
+    raw = {"clips": [suggestion(16, 23, 60, "spät"), suggestion(0, 7, 90, "früh"), suggestion(8, 15, 70, "mitte")]}
+    clips = parse_selection(raw, transcript, AUTO)
+    assert [c.title for c in clips] == ["früh", "mitte", "spät"]
+
+
+def test_auto_mode_still_prefers_higher_score_on_overlap(transcript):
+    raw = {"clips": [suggestion(0, 7, 50, "schwach"), suggestion(1, 8, 90, "stark")]}
+    assert [c.title for c in parse_selection(raw, transcript, AUTO)] == ["stark"]
+
+
+def test_topic_is_passed_through(transcript):
+    raw = {"clips": [{**suggestion(0, 7), "topic": "Lernen"}]}
+    assert parse_selection(raw, transcript, AUTO)[0].topic == "Lernen"
+
+
+def test_build_prompt_auto_mode_asks_for_topics(transcript):
+    prompt = build_prompt(transcript, AUTO, None, title_language="de")
+    assert "Themen" in prompt and "chronologisch" in prompt
+    assert "Sprache für title und hook: Deutsch" in prompt
+
+
+def test_short_video_is_a_single_chunk(transcript):
+    assert split_chunks(transcript, AUTO) == [(0, len(transcript.segments) - 1)]
+
+
+def test_long_video_is_split_into_overlapping_chunks():
+    t = long_transcript(120)
+    chunks = split_chunks(t, AUTO)
+    assert len(chunks) == 4
+    assert chunks[0][0] == 0 and chunks[-1][1] == len(t.segments) - 1
+    for (a0, a1), (b0, b1) in zip(chunks, chunks[1:]):
+        overlap = t.segments[a1].end - t.segments[b0].start
+        assert overlap >= AUTO.max_seconds  # jeder Clip passt komplett in einen Abschnitt
+        assert b0 > a0
+
+
+def test_select_clips_runs_per_chunk_and_merges(monkeypatch):
+    t = long_transcript(70)
+    settings = Settings(clips=AUTO)
+    chunks = split_chunks(t, AUTO)
+    prompts = []
+
+    def fake_structured(client, *, prompt, **kwargs):
+        prompts.append(prompt)
+        first, last = chunks[len(prompts) - 1]
+        return SelectionResponse.model_validate({"clips": [
+            {**suggestion(first + 2, first + 9, 80, f"A{len(prompts)}"), "topic": f"Thema {len(prompts)}"},
+            suggestion(last + 50, last + 60, 99, "außerhalb"),  # liegt nicht im Abschnitt
+        ]})
+
+    monkeypatch.setattr(select_mod.llm, "structured", fake_structured)
+    clips = select_mod.select_clips(t, settings, client=object())
+    assert len(prompts) == len(chunks) > 1
+    assert "Thema 1" in prompts[1]  # spätere Abschnitte kennen bereits gewählte Themen
+    assert [c.title for c in clips] == [f"A{i + 1}" for i in range(len(chunks))]

@@ -3,14 +3,19 @@
 Die Wörter eines Clips werden zu "Seiten" (max. N Zeilen à M Zeichen) gruppiert.
 Pro Wort entsteht ein Dialogue-Event, in dem genau dieses Wort hervorgehoben ist –
 so springt das Highlight synchron zur Sprache von Wort zu Wort.
+
+Zusätzlich kann der generierte Titel als Hook-Überschrift in den ersten Sekunden
+oben im Bild eingeblendet werden (eigener Style "Hook", siehe `hook_event`).
 """
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import SubtitleConfig
+from .config import HookTitleConfig, SubtitleConfig
 from .models import Transcript, Word
 from .transcribe import ends_sentence
 
@@ -143,9 +148,98 @@ def _page_text(page: Page, active: int, cfg: SubtitleConfig) -> str:
     return "\\N".join(rendered_lines)
 
 
+# --------------------------------------------------------------------------- Hook-Titel
+
+# Emojis & Symbole, die gängige Schriften (Arial, Montserrat) nicht enthalten
+_UNRENDERABLE = re.compile("[\U00010000-\U0010FFFF\u2600-\u27BF\uFE0F\u200D]")
+
+
+def clean_title(text: str) -> str:
+    """Entfernt Emojis, Anführungszeichen außen und doppelte Leerzeichen."""
+    text = _UNRENDERABLE.sub("", text)
+    text = " ".join(text.split())
+    return text.strip(" \"'„“”‚‘’«»")
+
+
+def wrap_title(text: str, max_chars: int, max_lines: int) -> list[str]:
+    """Bricht den Titel in möglichst gleich lange Zeilen um.
+
+    Gesucht wird die kleinste Zeilenzahl, bei der jede Zeile <= max_chars ist. Passt das
+    nicht in max_lines Zeilen, werden die Zeilen länger (die Schrift wird dann beim
+    Rendern verkleinert, siehe `hook_event`).
+    """
+    words = text.split()
+    if not words:
+        return []
+
+    def greedy(width: int) -> list[str]:
+        lines: list[str] = []
+        for w in words:
+            if lines and len(lines[-1]) + 1 + len(w) <= width:
+                lines[-1] += " " + w
+            else:
+                lines.append(w)
+        return lines
+
+    total = len(text)
+    longest = max(len(w) for w in words)
+    lines_needed = min(max_lines, max(1, math.ceil(total / max_chars)))
+    # Zielbreite für ausgeglichene Zeilen, dann so lange verbreitern, bis es passt
+    width = max(longest, math.ceil(total / lines_needed))
+    while len(lines := greedy(width)) > lines_needed:
+        width += 1
+    return lines
+
+
+def _hook_style_line(hook: HookTitleConfig, sub: SubtitleConfig) -> str:
+    bold = -1 if hook.bold else 0
+    if hook.box:
+        # BorderStyle 3: deckende Fläche in OutlineColour, Outline = Innenabstand
+        border_style, outline_color, outline, shadow = 3, hook.box_color, hook.box_padding, 0
+    else:
+        border_style, outline_color, outline, shadow = 1, hook.box_color, 6, 2
+    return (
+        f"Style: Hook,{hook.font or sub.font},{hook.font_size},"
+        f"{hex_to_ass(hook.text_color)},{hex_to_ass(hook.text_color)},"
+        f"{hex_to_ass(outline_color)},{hex_to_ass('#000000', 0x80)},"
+        f"{bold},0,0,0,100,100,0,0,{border_style},{outline:g},{shadow:g},8,"
+        f"{hook.margin_h},{hook.margin_h},{hook.margin_v},1"
+    )
+
+
+def hook_event(title: str, hook: HookTitleConfig, width: int = 1080, duration: float | None = None) -> str | None:
+    """Dialogue-Event für die Hook-Überschrift (oben mittig, mit Ein-/Ausblendung)."""
+    text = clean_title(title)
+    if hook.uppercase:
+        text = text.upper()
+    lines = wrap_title(text, hook.max_chars_per_line, hook.max_lines)
+    if not lines:
+        return None
+    end = hook.duration if duration is None else min(hook.duration, duration)
+    if end <= 0.05:
+        return None
+
+    tags = f"\\fad({int(hook.fade_in * 1000)},{int(hook.fade_out * 1000)})"
+    # Zu lange Zeilen: Schrift verkleinern statt über den Rand laufen
+    available = width - 2 * hook.margin_h
+    est_width = max(len(line) for line in lines) * hook.font_size * 0.58  # grobe Zeichenbreite
+    if est_width > available:
+        scale = max(50, int(available / est_width * 100))
+        tags += f"\\fscx{scale}\\fscy{scale}"
+    body = "\\N".join(escape_text(line) for line in lines)
+    return f"Dialogue: 1,{format_time(0)},{format_time(end)},Hook,,0,0,0,,{{{tags}}}{body}"
+
+
+# --------------------------------------------------------------------------- ASS-Datei
+
+
 def render_ass(words: list[Word], cfg: SubtitleConfig, width: int = 1080, height: int = 1920,
-               duration: float | None = None) -> str:
-    """Erzeugt den kompletten Inhalt einer .ass-Datei."""
+               duration: float | None = None, title: str | None = None,
+               hook: HookTitleConfig | None = None) -> str:
+    """Erzeugt den kompletten Inhalt einer .ass-Datei.
+
+    Mit `title` und aktivem `hook` wird zusätzlich die Hook-Überschrift eingeblendet.
+    """
     pages = build_pages(words, cfg.max_chars_per_line, cfg.max_lines, cfg.pause_break)
     events: list[str] = []
     for p_idx, page in enumerate(pages):
@@ -167,6 +261,13 @@ def render_ass(words: list[Word], cfg: SubtitleConfig, width: int = 1080, height
                 f"Dialogue: 0,{format_time(start)},{format_time(end)},Default,,0,0,0,,{_page_text(page, k, cfg)}"
             )
 
+    styles = [_style_line(cfg)]
+    if title and hook is not None and hook.enabled:
+        event = hook_event(title, hook, width, duration)
+        if event is not None:
+            styles.append(_hook_style_line(hook, cfg))
+            events.insert(0, event)
+
     header = "\n".join(
         [
             "[Script Info]",
@@ -181,7 +282,7 @@ def render_ass(words: list[Word], cfg: SubtitleConfig, width: int = 1080, height
             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
             "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
             "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-            _style_line(cfg),
+            *styles,
             "",
             "[Events]",
             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -191,6 +292,7 @@ def render_ass(words: list[Word], cfg: SubtitleConfig, width: int = 1080, height
 
 
 def write_ass(path: Path, words: list[Word], cfg: SubtitleConfig, width: int, height: int,
-              duration: float | None = None) -> Path:
-    path.write_text(render_ass(words, cfg, width, height, duration), encoding="utf-8")
+              duration: float | None = None, title: str | None = None,
+              hook: HookTitleConfig | None = None) -> Path:
+    path.write_text(render_ass(words, cfg, width, height, duration, title, hook), encoding="utf-8")
     return path

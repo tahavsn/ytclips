@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from dotenv import load_dotenv
@@ -16,6 +16,14 @@ from .errors import YtclipsError
 log = logging.getLogger(__name__)
 
 DEFAULT_CONFIG_FILES = ("config.yaml", "config.yml")
+
+
+def check_hex(v: str) -> str:
+    """Prüft eine Farbe im Format #RRGGBB und normalisiert sie auf Großbuchstaben."""
+    s = v.lstrip("#")
+    if len(s) != 6 or any(c not in "0123456789abcdefABCDEF" for c in s):
+        raise ValueError(f"Farbe muss im Format #RRGGBB angegeben werden, nicht {v!r}")
+    return "#" + s.upper()
 
 
 class DownloadConfig(BaseModel):
@@ -42,15 +50,38 @@ class LLMConfig(BaseModel):
 
 
 class ClipConfig(BaseModel):
-    count: int = Field(5, ge=1, le=50)
+    # Feste Anzahl (1–50) oder "auto": Claude gliedert das Video in Themen und
+    # erzeugt so viele Clips, wie der Inhalt sinnvoll hergibt (ideal für Podcasts).
+    count: int | Literal["auto"] = 5
     min_seconds: float = Field(30.0, gt=0)
     max_seconds: float = Field(60.0, gt=0)
+    # Lange Videos werden in Abschnitte dieser Länge (Minuten) zerlegt und einzeln
+    # analysiert. Abschnitte überlappen sich, damit kein Clip an der Grenze verloren geht.
+    chunk_minutes: float = Field(30.0, ge=5)
+
+    @field_validator("count", mode="before")
+    @classmethod
+    def _count(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            v = v.strip().lower()
+            if v == "auto":
+                return v
+            if not v.isdigit():
+                raise ValueError(f"clips.count muss eine Zahl oder 'auto' sein, nicht {v!r}")
+            v = int(v)
+        if isinstance(v, int) and not isinstance(v, bool) and not 1 <= v <= 50:
+            raise ValueError("clips.count muss zwischen 1 und 50 liegen (oder 'auto')")
+        return v
 
     @model_validator(mode="after")
     def _check_range(self) -> "ClipConfig":
         if self.min_seconds > self.max_seconds:
             raise ValueError("clips.min_seconds darf nicht größer als clips.max_seconds sein")
         return self
+
+    @property
+    def is_auto(self) -> bool:
+        return self.count == "auto"
 
 
 class SubtitleConfig(BaseModel):
@@ -76,10 +107,39 @@ class SubtitleConfig(BaseModel):
     @field_validator("text_color", "highlight_color", "outline_color")
     @classmethod
     def _hex(cls, v: str) -> str:
-        s = v.lstrip("#")
-        if len(s) != 6 or any(c not in "0123456789abcdefABCDEF" for c in s):
-            raise ValueError(f"Farbe muss im Format #RRGGBB angegeben werden, nicht {v!r}")
-        return "#" + s.upper()
+        return check_hex(v)
+
+
+class HookTitleConfig(BaseModel):
+    """Überschrift (Hook-Titel), die zu Beginn des Clips oben eingeblendet wird.
+
+    Die Standardwerte halten den Text in der Safe Zone von TikTok, Reels und Shorts:
+    Oben verdecken die Plattformen ca. 250 px (Tabs, Suche, Kamera-Icon), rechts
+    liegen die Aktions-Buttons erst ab etwa der Bildmitte.
+    """
+
+    enabled: bool = True
+    duration: float = Field(5.0, gt=0)  # Sekunden ab Clipbeginn
+    font: str | None = None  # None = Schrift der Untertitel
+    font_size: int = 70
+    bold: bool = True
+    uppercase: bool = False
+    text_color: str = "#000000"
+    # box=True: Text auf farbiger Fläche (box_color); sonst Outline in box_color
+    box: bool = True
+    box_color: str = "#FFFFFF"
+    box_padding: float = 16
+    margin_v: int = 290  # Abstand vom oberen Rand (px bei 1920 Höhe)
+    margin_h: int = 90
+    max_chars_per_line: int = 22
+    max_lines: int = 3
+    fade_in: float = 0.15
+    fade_out: float = 0.3
+
+    @field_validator("text_color", "box_color")
+    @classmethod
+    def _hex(cls, v: str) -> str:
+        return check_hex(v)
 
 
 class TranslationConfig(BaseModel):
@@ -112,6 +172,7 @@ class Settings(BaseModel):
     llm: LLMConfig = LLMConfig()
     clips: ClipConfig = ClipConfig()
     subtitles: SubtitleConfig = SubtitleConfig()
+    hook_title: HookTitleConfig = HookTitleConfig()
     translation: TranslationConfig = TranslationConfig()
     crop: CropConfig = CropConfig()
     export: ExportConfig = ExportConfig()

@@ -96,3 +96,54 @@ def test_clip_words_shifts_to_clip_start():
     words = clip_words(t, 9.5, 12.0)
     assert [w.text for w in words] == ["im", "clip"]
     assert words[0].start == pytest.approx(0.5)
+
+
+# --------------------------------------------------------------------------- Hook-Titel
+
+from ytclips.config import HookTitleConfig  # noqa: E402
+from ytclips.subtitles import clean_title, hook_event, wrap_title  # noqa: E402
+
+
+def test_wrap_title_balances_lines():
+    lines = wrap_title("Warum 90 Prozent aller Gründer im ersten Jahr scheitern", 22, 3)
+    assert len(lines) == 3
+    assert all(len(line) <= 22 for line in lines)
+    assert " ".join(lines) == "Warum 90 Prozent aller Gründer im ersten Jahr scheitern"
+
+
+def test_wrap_title_short_text_stays_one_line():
+    assert wrap_title("Der größte Fehler", 22, 3) == ["Der größte Fehler"]
+
+
+def test_wrap_title_respects_max_lines_even_if_lines_get_long():
+    lines = wrap_title("eins zwei drei vier fünf sechs sieben acht neun zehn elf zwölf", 10, 2)
+    assert len(lines) == 2
+
+
+def test_clean_title_removes_emojis_and_outer_quotes():
+    assert clean_title('„Das ändert alles 🔥🚀"') == "Das ändert alles"
+
+
+def test_render_ass_with_title_adds_hook_style_and_event():
+    ass = render_ass(make_words("eins zwei"), SubtitleConfig(), 1080, 1920, duration=30,
+                     title="Der größte Fehler beim Lernen", hook=HookTitleConfig())
+    styles = [line for line in ass.splitlines() if line.startswith("Style:")]
+    assert styles[0].startswith("Style: Default,") and styles[1].startswith("Style: Hook,")
+    assert ",3,16,0,8," in styles[1]  # Box, Innenabstand, kein Schatten, oben mittig
+    assert styles[1].endswith(",90,90,290,1")  # Safe-Zone-Ränder
+    hook = next(line for line in ass.splitlines() if ",Hook," in line and line.startswith("Dialogue:"))
+    assert hook.startswith("Dialogue: 1,0:00:00.00,0:00:05.00,Hook,")
+    assert "\\fad(150,300)" in hook and "\\N" in hook
+
+
+def test_hook_is_clamped_to_clip_duration_and_can_be_disabled():
+    event = hook_event("Titel", HookTitleConfig(duration=5), duration=3.2)
+    assert ",0:00:03.20,Hook," in event
+    ass = render_ass([], SubtitleConfig(), title="Titel", hook=HookTitleConfig(enabled=False))
+    assert "Hook" not in ass
+    assert "Hook" not in render_ass([], SubtitleConfig(), title="", hook=HookTitleConfig())
+
+
+def test_overlong_hook_line_is_scaled_down():
+    event = hook_event("Donaudampfschifffahrtsgesellschaftskapitänsmütze", HookTitleConfig())
+    assert "\\fscx" in event

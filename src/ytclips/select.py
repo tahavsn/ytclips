@@ -4,6 +4,14 @@ Claude bekommt das Transkript mit nummerierten Segmenten und antwortet mit
 Segment-ids. Weil Segmente an Satzgrenzen enden (siehe transcribe.resegment),
 liegen die Schnittpunkte automatisch auf Satzgrenzen. `parse_selection`
 validiert die Antwort und korrigiert Länge, Überlappungen und Grenzen.
+
+Zwei Modi:
+- feste Anzahl (`--clips 5`): die N stärksten Clips, nach score sortiert;
+- Auto-Modus (`--clips auto`): Claude gliedert das Video in Themen und wählt pro
+  ergiebigem Thema einen (oder wenige) Clips – die Anzahl ergibt sich aus dem Inhalt.
+
+Lange Videos (Podcasts) werden in überlappende Abschnitte zerlegt (`split_chunks`),
+damit jede Anfrage überschaubar bleibt und das Modell den Überblick behält.
 """
 
 from __future__ import annotations
@@ -28,6 +36,12 @@ log = logging.getLogger(__name__)
 LEAD_IN = 0.15
 TAIL_OUT = 0.35
 
+# Bei Änderungen an den Prompts erhöhen – macht gecachte Auswahlen ungültig.
+PROMPT_VERSION = 2
+
+# Heuristik im Auto-Modus: ungefähr ein Clip pro so vielen Sekunden Video
+HEURISTIC_AUTO_SECONDS_PER_CLIP = 300
+
 
 class ClipSuggestion(BaseModel):
     start_id: int
@@ -36,6 +50,7 @@ class ClipSuggestion(BaseModel):
     hook: str
     reason: str
     score: float
+    topic: str = ""
 
 
 class SelectionResponse(BaseModel):
@@ -53,42 +68,166 @@ Ein guter Clip:
 
 Du antwortest ausschließlich mit Segment-ids aus dem Transkript. start_id ist das erste,
 end_id das letzte Segment des Clips (inklusive). Clips dürfen sich nicht überschneiden.
-title (max. 60 Zeichen), hook und reason schreibst du auf Deutsch. score ist deine Einschätzung
-des viralen Potenzials von 0 bis 100."""
+
+Felder:
+- title: Die Überschrift, die in den ersten Sekunden groß oben im Video eingeblendet wird.
+  Kurz und neugierig machend (ideal 25–45, höchstens 55 Zeichen), passt zum Inhalt des Clips,
+  keine Emojis, keine Hashtags, keine Anführungszeichen. Sprache: siehe Anfrage.
+- hook: der Einstieg bzw. die Kernaussage des Clips in einem Satz (Sprache wie title).
+- reason: kurze Begründung der Auswahl auf Deutsch.
+- topic: das Thema des Abschnitts in wenigen Wörtern auf Deutsch.
+- score: deine Einschätzung des viralen Potenzials von 0 bis 100."""
 
 
-def format_transcript(transcript: Transcript) -> str:
+def format_transcript(transcript: Transcript, first: int = 0, last: int | None = None) -> str:
+    """Transkript als nummerierte Zeilen; die ids sind global (auch in Abschnitten)."""
+    segments = transcript.segments
+    last = len(segments) - 1 if last is None else last
     return "\n".join(
-        f"[{i}] {s.start:7.1f}-{s.end:7.1f} | {s.text}" for i, s in enumerate(transcript.segments)
+        f"[{i}] {segments[i].start:7.1f}-{segments[i].end:7.1f} | {segments[i].text}"
+        for i in range(first, last + 1)
     )
 
 
-def build_prompt(transcript: Transcript, cfg: ClipConfig, n: int) -> str:
-    return (
-        f"Wähle die {n} stärksten Abschnitte für Shorts aus. Jeder Clip muss zwischen "
-        f"{cfg.min_seconds:.0f} und {cfg.max_seconds:.0f} Sekunden lang sein "
-        f"(Ende des letzten minus Start des ersten Segments). Sortiere nach score absteigend.\n\n"
-        f"Sprache des Transkripts: {transcript.language}\n"
-        f"Videolänge: {transcript.duration:.0f} s\n\n"
-        f"Transkript (Format: [id] start-ende | Text):\n{format_transcript(transcript)}"
+def _language_name(code: str) -> str:
+    from .translate import LANGUAGE_NAMES
+
+    return LANGUAGE_NAMES.get(code.split("-")[0].lower(), code)
+
+
+def build_prompt(
+    transcript: Transcript,
+    cfg: ClipConfig,
+    n: int | None,
+    *,
+    title_language: str = "de",
+    chunk: tuple[int, int] | None = None,
+    chunk_index: int = 0,
+    chunk_total: int = 1,
+    known_topics: list[str] | None = None,
+) -> str:
+    """Baut die Anfrage. n=None bedeutet Auto-Modus (Anzahl ergibt sich aus den Themen)."""
+    first, last = chunk if chunk is not None else (0, len(transcript.segments) - 1)
+    length = (
+        f"Jeder Clip muss zwischen {cfg.min_seconds:.0f} und {cfg.max_seconds:.0f} Sekunden lang sein "
+        f"(Ende des letzten minus Start des ersten Segments)."
     )
+    if n is None:
+        task = (
+            "Gehe das Video chronologisch durch und gliedere es in seine Themen. Für jedes Thema, "
+            "das einen eigenständigen, starken Clip hergibt, wählst du den besten Abschnitt; bei langen, "
+            "ergiebigen Themen auch zwei oder drei, aber nur, wenn sie unterschiedliche Aussagen haben. "
+            "Themen ohne starken Moment (Smalltalk, Organisatorisches, Werbung, Wiederholungen) lässt du "
+            "weg. Die Anzahl der Clips ergibt sich allein aus dem Inhalt – lieber ein Clip weniger als "
+            "ein schwacher, aber auch keinen guten Moment auslassen. Gib bei jedem Clip das Thema an. "
+            f"{length} Sortiere chronologisch."
+        )
+    else:
+        task = (
+            f"Wähle die {n} stärksten Abschnitte für Shorts aus, möglichst aus unterschiedlichen Themen. "
+            f"{length} Sortiere nach score absteigend."
+        )
+
+    parts = [
+        task,
+        "",
+        f"Sprache des Transkripts: {transcript.language}",
+        f"Sprache für title und hook: {_language_name(title_language)}",
+        f"Videolänge: {transcript.duration:.0f} s",
+    ]
+    if chunk_total > 1:
+        seg = transcript.segments
+        parts.append(
+            f"Dies ist Abschnitt {chunk_index + 1} von {chunk_total} "
+            f"({seg[first].start:.0f}–{seg[last].end:.0f} s). Wähle nur Clips aus diesem Abschnitt."
+        )
+    if known_topics:
+        parts.append(
+            "Bereits aus früheren Abschnitten gewählte Themen (keinen Clip mit derselben Aussage "
+            "wiederholen): " + "; ".join(known_topics)
+        )
+    parts += ["", f"Transkript (Format: [id] start-ende | Text):\n{format_transcript(transcript, first, last)}"]
+    return "\n".join(parts)
 
 
-def select_clips(transcript: Transcript, settings: Settings, client=None) -> list[ClipCandidate]:
+def split_chunks(transcript: Transcript, cfg: ClipConfig) -> list[tuple[int, int]]:
+    """Teilt lange Transkripte in überlappende Abschnitte (Segment-id-Bereiche, inklusive).
+
+    Die Überlappung ist länger als ein Clip, damit jeder mögliche Clip vollständig in
+    mindestens einem Abschnitt liegt. Ein sehr kurzer Rest wird an den letzten Abschnitt angehängt.
+    """
+    segments = transcript.segments
+    if not segments:
+        return []
+    size = cfg.chunk_minutes * 60
+    overlap = cfg.max_seconds + 30
+    total = segments[-1].end
+    if total - segments[0].start <= size * 1.25:
+        return [(0, len(segments) - 1)]
+
+    chunks: list[tuple[int, int]] = []
+    first = 0
+    while True:
+        limit = segments[first].start + size
+        if total - limit <= size * 0.25:
+            chunks.append((first, len(segments) - 1))
+            break
+        last = first
+        while last + 1 < len(segments) and segments[last + 1].end <= limit:
+            last += 1
+        chunks.append((first, last))
+        # Nächster Abschnitt beginnt `overlap` Sekunden vor dem Ende, auf einem Satzanfang
+        nxt = last
+        while nxt > first + 1 and segments[last].end - segments[nxt].start < overlap:
+            nxt -= 1
+        while nxt > first + 1 and not _ends_sentence(segments[nxt - 1]):
+            nxt -= 1
+        first = max(nxt, first + 1)
+    return chunks
+
+
+def select_clips(
+    transcript: Transcript, settings: Settings, client=None, *, title_language: str | None = None
+) -> list[ClipCandidate]:
     cfg = settings.clips
-    # Etwas mehr anfragen, damit nach der Validierung genug übrig bleiben
-    requested = cfg.count + max(1, math.ceil(cfg.count * 0.5))
+    title_language = title_language or settings.target_language
+    # Bei fester Anzahl etwas mehr anfragen, damit nach der Validierung genug übrig bleiben
+    requested = None if cfg.is_auto else cfg.count + max(1, math.ceil(cfg.count * 0.5))
+    chunks = split_chunks(transcript, cfg)
     client = client or llm.make_client(settings)
-    log.info("Lasse Claude die %d besten Clips auswählen …", cfg.count)
-    response = llm.structured(
-        client,
-        model=settings.llm.model,
-        system=SYSTEM,
-        prompt=build_prompt(transcript, cfg, requested),
-        schema=SelectionResponse,
-        effort=settings.llm.select_effort,
-    )
-    return parse_selection(response, transcript, cfg)
+    if cfg.is_auto:
+        log.info("Lasse Claude das Video nach Themen gliedern und passende Clips wählen …")
+    else:
+        log.info("Lasse Claude die %d besten Clips auswählen …", cfg.count)
+    if len(chunks) > 1:
+        log.info("Langes Video: Analyse in %d Abschnitten à ca. %.0f min.", len(chunks), cfg.chunk_minutes)
+
+    suggestions: list[ClipSuggestion] = []
+    for idx, chunk in enumerate(chunks):
+        if len(chunks) > 1:
+            log.info("  Abschnitt %d/%d …", idx + 1, len(chunks))
+        topics = list(dict.fromkeys(s.topic for s in suggestions if s.topic)) if cfg.is_auto else None
+        response = llm.structured(
+            client,
+            model=settings.llm.model,
+            system=SYSTEM,
+            prompt=build_prompt(
+                transcript, cfg, requested,
+                title_language=title_language, chunk=chunk, chunk_index=idx,
+                chunk_total=len(chunks), known_topics=topics,
+            ),
+            schema=SelectionResponse,
+            effort=settings.llm.select_effort,
+        )
+        # Ids außerhalb des Abschnitts verwerfen (das Modell soll nur hier auswählen)
+        first, last = chunk
+        suggestions += [c for c in response.clips if first <= c.start_id <= last and first <= c.end_id <= last]
+    return parse_selection(SelectionResponse(clips=suggestions), transcript, cfg)
+
+
+def heuristic_auto_count(transcript: Transcript) -> int:
+    """Grobe Clip-Anzahl für die Heuristik im Auto-Modus (sie kennt keine Themen)."""
+    return max(1, round(transcript.duration / HEURISTIC_AUTO_SECONDS_PER_CLIP))
 
 
 # --------------------------------------------------------------------------- Parsing
@@ -192,7 +331,12 @@ def parse_selection(
     cfg: ClipConfig,
     max_overlap: float = 0.2,
 ) -> list[ClipCandidate]:
-    """Validiert die Modellantwort und erzeugt bis zu cfg.count Clips, nach score sortiert."""
+    """Validiert die Modellantwort und erzeugt die Clips.
+
+    Feste Anzahl: bis zu cfg.count Clips, nach score sortiert.
+    Auto-Modus: alle gültigen, nicht überlappenden Clips, chronologisch sortiert.
+    Bei Überlappungen gewinnt immer der Clip mit dem höheren score.
+    """
     suggestions = _coerce(raw)
     segments = transcript.segments
     if not segments:
@@ -218,12 +362,13 @@ def parse_selection(
             hook=sug.hook.strip(),
             reason=sug.reason.strip(),
             score=max(0.0, min(100.0, float(sug.score))),
+            topic=sug.topic.strip(),
         )
         if any(_overlap(clip, c) > max_overlap for c in candidates):
             log.info("Verwerfe Clip '%s': überschneidet sich mit einem besseren Clip.", clip.title)
             continue
         candidates.append(clip)
-        if len(candidates) >= cfg.count:
+        if not cfg.is_auto and len(candidates) >= cfg.count:
             break
 
     if not candidates:
@@ -231,7 +376,10 @@ def parse_selection(
             "Es konnte kein gültiger Clip ausgewählt werden.",
             hint="Ist das Video lang genug? Passe ggf. --min-len/--max-len an.",
         )
-    if len(candidates) < cfg.count:
+    if cfg.is_auto:
+        candidates.sort(key=lambda c: c.start)
+        log.info("Auto-Modus: %d Clips gefunden.", len(candidates))
+    elif len(candidates) < cfg.count:
         log.warning("Nur %d von %d gewünschten Clips gefunden.", len(candidates), cfg.count)
     return candidates
 
@@ -242,6 +390,15 @@ _HOOK_PATTERN = re.compile(
     r"\?|!|\b(you|du|ihr|why|warum|how|wie|secret|geheim|never|nie|always|immer|mistake|fehler)\b|\d",
     re.IGNORECASE,
 )
+
+
+def _shorten(text: str, max_len: int) -> str:
+    """Kürzt an einer Wortgrenze und hängt "…" an (für Titel aus der Heuristik)."""
+    text = text.strip()
+    if len(text) <= max_len:
+        return text
+    cut = text[: max_len - 1].rsplit(" ", 1)[0].rstrip(",;:-–")
+    return (cut or text[: max_len - 1]) + "…"
 
 
 def heuristic_selection(transcript: Transcript, cfg: ClipConfig) -> SelectionResponse:
@@ -266,7 +423,7 @@ def heuristic_selection(transcript: Transcript, cfg: ClipConfig) -> SelectionRes
             ClipSuggestion(
                 start_id=s,
                 end_id=e,
-                title=hook[:60],
+                title=_shorten(hook, 55),
                 hook=hook,
                 reason=f"Heuristik: {density:.1f} Wörter/s, Hook-Signale im ersten Satz.",
                 score=round(min(100.0, score), 1),

@@ -32,3 +32,25 @@ def test_invalid_values_raise_readable_error(tmp_path):
 def test_missing_config_file(tmp_path):
     with pytest.raises(YtclipsError, match="nicht gefunden"):
         load_settings(tmp_path / "fehlt.yaml")
+
+
+@pytest.mark.parametrize("value,expected", [("auto", "auto"), ("AUTO", "auto"), ("7", 7), (3, 3)])
+def test_clip_count_accepts_number_or_auto(tmp_path, monkeypatch, value, expected):
+    monkeypatch.chdir(tmp_path)
+    s = load_settings(None, {"clips": {"count": value}})
+    assert s.clips.count == expected
+    assert s.clips.is_auto == (expected == "auto")
+
+
+@pytest.mark.parametrize("value", ["viele", "0", 51])
+def test_clip_count_rejects_invalid_values(tmp_path, monkeypatch, value):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(YtclipsError, match="Ungültige Konfiguration"):
+        load_settings(None, {"clips": {"count": value}})
+
+
+def test_hook_title_defaults_and_colors(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    s = load_settings(None, {"hook_title": {"box_color": "#ff0000"}})
+    assert s.hook_title.enabled and s.hook_title.duration == 5
+    assert s.hook_title.box_color == "#FF0000"

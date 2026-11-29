@@ -1,4 +1,4 @@
-"""Kommandozeile: `ytclips run <url|datei> --clips 5 --lang de --output ./out`."""
+"""Kommandozeile: `ytclips run <url|datei> --clips 5|auto --lang de --output ./out`."""
 
 from __future__ import annotations
 
@@ -53,7 +53,14 @@ def main(
 @app.command()
 def run(
     source: Annotated[str, typer.Argument(help="YouTube-URL oder Pfad zu einer lokalen Videodatei.")],
-    clips: Annotated[Optional[int], typer.Option("--clips", "-n", min=1, max=50, help="Anzahl der Clips.")] = None,
+    clips: Annotated[
+        Optional[str],
+        typer.Option(
+            "--clips", "-n",
+            help="Anzahl der Clips (1–50) oder 'auto': so viele, wie die Themen des Videos hergeben "
+            "(ideal für Podcasts und lange Videos).",
+        ),
+    ] = None,
     lang: Annotated[str, typer.Option("--lang", "-l", help="Zielsprache der Untertitel.")] = "de",
     output: Annotated[Path, typer.Option("--output", "-o", help="Ausgabeordner.")] = Path("./out"),
     config: Annotated[Optional[Path], typer.Option("--config", "-c", help="Pfad zu config.yaml.")] = None,
@@ -69,6 +76,9 @@ def run(
         str, typer.Option("--selector", help="Clip-Auswahl: 'claude' oder 'heuristic' (offline).")
     ] = "claude",
     no_translate: Annotated[bool, typer.Option("--no-translate", help="Untertitel in Originalsprache.")] = False,
+    no_hook_title: Annotated[
+        bool, typer.Option("--no-hook-title", help="Keine Hook-Überschrift oben im Video einblenden.")
+    ] = False,
     no_face: Annotated[bool, typer.Option("--no-face-tracking", help="Immer Center-Crop verwenden.")] = False,
     no_cache: Annotated[bool, typer.Option("--no-cache", help="Zwischenergebnisse neu berechnen.")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Ausführliche Logs.")] = False,
@@ -83,6 +93,7 @@ def run(
         "clips": {"count": clips, "min_seconds": min_len, "max_seconds": max_len},
         "whisper": {"model": whisper_model},
         "crop": {"face_tracking": False} if no_face else {},
+        "hook_title": {"enabled": False} if no_hook_title else {},
     }
     try:
         from .pipeline import run as run_pipeline
@@ -109,6 +120,13 @@ def run(
     _print_summary(meta_path)
 
 
+def _fmt_time(seconds: float) -> str:
+    """Startzeit lesbar machen – bei langen Videos als (H:)MM:SS."""
+    m, sec = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+
 def _print_summary(meta_path: Path) -> None:
     import json
 
@@ -120,9 +138,15 @@ def _print_summary(meta_path: Path) -> None:
     table.add_column("Dauer", justify="right")
     table.add_column("Score", justify="right")
     table.add_column("Crop")
+    show_topic = any(c.get("topic") for c in meta["clips"])
+    if show_topic:
+        table.add_column("Thema")
     for c in meta["clips"]:
-        table.add_row(str(c["index"]), c["title"], f"{c['start']:.1f}s", f"{c['duration']:.1f}s",
-                      f"{c['score']:.0f}", c["crop_mode"])
+        row = [str(c["index"]), c["title"], _fmt_time(c["start"]), f"{c['duration']:.1f}s",
+               f"{c['score']:.0f}", c["crop_mode"]]
+        if show_topic:
+            row.append(c.get("topic", ""))
+        table.add_row(*row)
     Console().print(table)
     Console().print(f"Ausgabe: [bold]{meta_path.parent}[/] (Metadaten: {meta_path.name})")
 

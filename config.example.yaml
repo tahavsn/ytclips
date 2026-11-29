@@ -17,9 +17,10 @@ llm:
   select_effort: high
 
 clips:
-  count: 5
+  count: 5               # feste Anzahl (1–50) oder "auto": so viele Clips, wie die Themen hergeben
   min_seconds: 30
   max_seconds: 60
+  chunk_minutes: 30      # lange Videos (Podcasts) werden in überlappende Abschnitte dieser Länge zerlegt
 
 subtitles:
   font: "Arial"            # z. B. "Montserrat ExtraBold", falls installiert
@@ -34,6 +35,21 @@ subtitles:
   margin_v: 480          # Abstand vom unteren Rand (px bei 1920 Höhe) -> unteres Drittel
   max_chars_per_line: 20 # Anzeige im Video (große Schrift, 9:16)
   max_lines: 2
+
+hook_title:              # Überschrift in den ersten Sekunden oben im Video
+  enabled: true
+  duration: 5            # Sekunden ab Clipbeginn
+  font: null             # null = Schrift der Untertitel
+  font_size: 70
+  uppercase: false
+  text_color: "#000000"
+  box: true              # true = Text auf Fläche, false = Text mit Outline
+  box_color: "#FFFFFF"   # Farbe der Fläche bzw. der Outline
+  box_padding: 16        # Innenabstand der Fläche
+  margin_v: 290          # Abstand vom oberen Rand – bleibt unter der Plattform-UI (Safe Zone)
+  margin_h: 90
+  max_chars_per_line: 22
+  max_lines: 3
 
 translation:
   max_chars_per_line: 42 # Lesbarkeitsregel für die Übersetzung

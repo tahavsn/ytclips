@@ -150,7 +150,14 @@ class TranslationConfig(BaseModel):
 class CropConfig(BaseModel):
     face_tracking: bool = True
     face_model: str = "full"  # "full" (auch kleine Gesichter) oder "short" (Nahaufnahmen)
-    sample_fps: float = 4.0
+    # Aktiven Sprecher über Lippenbewegung erkennen (sonst: größtes Gesicht)
+    active_speaker: bool = True
+    # Lippenbewegung braucht eine feinere Abtastung als reines Gesichtstracking
+    sample_fps: float = 8.0
+    # Neuer Sprecher muss so lange klar dominieren, bevor geschnitten wird
+    speaker_switch_seconds: float = 0.8
+    # Mindestdauer einer Einstellung nach einem Schnitt
+    min_shot_seconds: float = 1.5
     # Kamera bewegt sich erst, wenn das Gesicht so weit (Anteil der Bildbreite) abweicht
     deadzone: float = 0.08
     min_detection_confidence: float = 0.5

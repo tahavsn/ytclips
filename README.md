@@ -26,8 +26,10 @@ Podcasts und lange Videos.
   überlappenden Abschnitten analysiert, damit auch mehrstündige Podcasts zuverlässig funktionieren
 - **Hook-Überschrift**: der generierte Titel wird in den ersten 5 Sekunden oben im Video eingeblendet –
   innerhalb der Safe Zone von TikTok, Reels und Shorts
-- **Gesichtstracking** mit MediaPipe: der Sprecher bleibt im 9:16-Ausschnitt zentriert (ruhige
-  „Deadzone-Kamera“, harte Schnitte bei Szenenwechseln, Fallback: Center-Crop)
+- **Sprechererkennung** mit MediaPipe: die Kamera folgt der Person, **die gerade spricht** – erkannt an der
+  Lippenbewegung während gesprochener Wörter. Bei Podcast-Runden mit mehreren Personen wird wie bei einer
+  Bildregie hart auf den neuen Sprecher geschnitten (mit Hysterese, damit kurze Einwürfe keinen Schnitt
+  auslösen). Ruhige „Deadzone-Kamera“ innerhalb einer Einstellung, Fallback: Center-Crop
 - **Untertitel im TikTok-Stil**: große Schrift, dicke Outline, unteres Drittel,
   **Wort-für-Wort-Highlighting**
 - **Export** als H.264/AAC-MP4 (High Profile, yuv420p, 30 fps, `faststart`, Lautheit auf −14 LUFS normalisiert)
@@ -96,7 +98,9 @@ ytclips run <youtube-url|datei> [OPTIONEN]
 | `--selector` | `claude` oder `heuristic` (offline) | `claude` |
 | `--no-translate` | Untertitel in Originalsprache | aus |
 | `--no-hook-title` | Keine Hook-Überschrift einblenden | aus |
-| `--no-face-tracking` | Immer Center-Crop | aus |
+| `--no-face-tracking` | Kamera springt zwischen Personen hin und her | `crop.speaker_switch_seconds` / `crop.min_shot_seconds` erhöhen |
+| Kamera bleibt zu lange beim falschen Sprecher | `crop.speaker_switch_seconds` verringern (z. B. 0.5) |
+| Immer Center-Crop | aus |
 | `--no-cache` | Zwischenergebnisse neu berechnen | aus |
 | `-v, --verbose` | Ausführliche Logs | aus |
 
@@ -183,7 +187,7 @@ out/<video-id>/
       "score": 92,
       "topic": "Scheitern als Gründer",
       "subtitle_file": "clip_01_warum-90-prozent-scheitern.ass",
-      "crop_mode": "face"
+      "crop_mode": "speaker"
     }
   ]
 }
@@ -237,7 +241,7 @@ Segment auf mehrere kurze „Seiten“ verteilt.
 | `transcribe.py` | faster-whisper mit Wort-Zeitstempeln; danach Neusegmentierung an Satzenden/Pausen (≤ 7 s, ≤ 84 Zeichen) |
 | `translate.py` | Batches nummerierter Segmente → Claude (Structured Outputs). Fehlende Zeilen werden nachgefragt. Die Wortzeiten der Übersetzung werden auf die Sprechintervalle des Originals verteilt |
 | `select.py` | Claude wählt Clips über **Segment-ids**, damit jeder Schnitt auf einer Segmentgrenze liegt – im Auto-Modus pro Thema. Lange Transkripte werden in überlappende Abschnitte zerlegt. `parse_selection` validiert, zieht Start/Ende auf Satzgrenzen, korrigiert die Länge und filtert Überlappungen |
-| `crop.py` | MediaPipe-Gesichtserkennung mit 4 fps, Median-Glättung und Deadzone-Kamera → zeitabhängige ffmpeg-`crop`-Expression |
+| `crop.py` | MediaPipe-Gesichtserkennung mit 8 fps (plus Kacheln für kleine Gesichter in Totalen), FaceLandmarker misst die Mundöffnung jedes Gesichts. Gesichter werden zu Tracks verbunden; wer während Sprache die Lippen am stärksten bewegt, bekommt die Kamera. Danach Median-Glättung und Deadzone-Kamera → zeitabhängige ffmpeg-`crop`-Expression |
 | `subtitles.py` | Wörter → Seiten (≤ 2 Zeilen) → ein ASS-Event pro Wort mit hervorgehobenem aktivem Wort; dazu die Hook-Überschrift als eigener Style oben |
 | `export.py` | ein ffmpeg-Durchlauf: Schnitt, Crop, Skalierung auf 1080×1920, Untertitel einbrennen, Encoding |
 | `pipeline.py` | verbindet alles, nutzt den Cache in `.cache/ytclips/<video-id>/` |
@@ -271,7 +275,8 @@ noch API-Key.
 
 ## Roadmap
 
-- [ ] Sprecher-Diarisierung: bei mehreren Personen auf den aktiven Sprecher schneiden
+- [x] Aktiver Sprecher: bei mehreren Personen auf den Sprechenden schneiden (Lippenbewegung)
+- [ ] Zusätzlich Audio-Diarisierung, wenn Sprecher im Profil oder außerhalb des Bildes sind
 - [ ] Split-Screen-Layout für Podcasts mit zwei Personen
 - [ ] Blur-Hintergrund statt Crop für Inhalte ohne Personen (Screencasts, Folien)
 - [ ] Emojis und Keyword-Hervorhebung in den Untertiteln

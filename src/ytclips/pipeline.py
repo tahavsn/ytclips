@@ -104,8 +104,10 @@ def run(
         stem = f"clip_{i:02d}_{slugify(clip.title)}"
         log.info("[%d/%d] %s (%.1f–%.1f s, %.0f s)", i, len(clips), clip.title, clip.start, clip.end, clip.duration)
 
+        # Sprechintervalle aus dem Original-Transkript: nur dort zählt Lippenbewegung
+        speech = [(w.start, w.end) for w in subtitles.clip_words(transcript, clip.start, clip.end)]
         plan = crop.plan_crop(video.path, clip.start, clip.end, info["width"], info["height"], settings.crop,
-                              settings.cache_dir)
+                              settings.cache_dir, speech=speech)
         words = subtitles.clip_words(subtitle_transcript, clip.start, clip.end)
         ass_path = subtitles.write_ass(out_dir / f"{stem}.ass", words, settings.subtitles,
                                        settings.export.width, settings.export.height, clip.duration,

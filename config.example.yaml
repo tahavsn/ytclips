@@ -60,6 +60,7 @@ crop:
   face_model: full       # full = auch kleine Gesichter, short = Nahaufnahmen
   sample_fps: 8          # Abtastrate für Gesichter/Lippen (höher = genauer, langsamer)
   active_speaker: true   # Kamera folgt der Person, die gerade spricht (Lippenbewegung)
+  voice_diarization: true  # Sprecherwechsel über die Stimme erkennen (lädt einmalig ~26 MB Modell)
   speaker_switch_seconds: 0.8  # so lange muss ein neuer Sprecher klar dominieren
   min_shot_seconds: 1.5  # Mindestdauer einer Einstellung
 

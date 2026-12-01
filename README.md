@@ -26,10 +26,14 @@ Podcasts und lange Videos.
   überlappenden Abschnitten analysiert, damit auch mehrstündige Podcasts zuverlässig funktionieren
 - **Hook-Überschrift**: der generierte Titel wird in den ersten 5 Sekunden oben im Video eingeblendet –
   mit „?“ oder „!“ und passenden Farb-Emojis, innerhalb der Safe Zone von TikTok, Reels und Shorts
-- **Sprechererkennung** mit MediaPipe: die Kamera folgt der Person, **die gerade spricht** – erkannt an der
-  Lippenbewegung während gesprochener Wörter. Bei Podcast-Runden mit mehreren Personen wird wie bei einer
-  Bildregie hart auf den neuen Sprecher geschnitten (mit Hysterese, damit kurze Einwürfe keinen Schnitt
-  auslösen). Ruhige „Deadzone-Kamera“ innerhalb einer Einstellung, Fallback: Center-Crop
+- **Sprechererkennung** aus Stimme + Lippen: die Kamera folgt der Person, **die gerade spricht**.
+  Stimmabdrücke (WeSpeaker, ONNX) erkennen, *wann* jemand anderes spricht und welche Sätze zur selben
+  Person gehören; die Lippenbewegung (MediaPipe) ordnet jeder Stimme ihr Gesicht zu – gemittelt über den
+  ganzen Clip, sodass lachende oder nickende Zuhörer die Kamera nicht stehlen. Wer dauerhaft im Profil sitzt
+  (Lippen nicht messbar), bekommt die Stimme, die sonst niemandem gehört. Bei Podcast-Runden wird wie bei
+  einer Bildregie hart geschnitten – genau am Beginn des neuen Satzes. Verdeckt eine Einblendung den
+  Sprecher, bleibt die Kamera bei ihm. Ohne Stimmmodell: reine Lippen-Erkennung mit Hysterese.
+  Ruhige „Deadzone-Kamera“ innerhalb einer Einstellung, Fallback: Center-Crop
 - **Untertitel im TikTok-Stil**: große Schrift, dicke Outline, unteres Drittel,
   **Wort-für-Wort-Highlighting**
 - **Export** als H.264/AAC-MP4 (High Profile, yuv420p, 30 fps, `faststart`, Lautheit auf −14 LUFS normalisiert)
@@ -193,7 +197,7 @@ out/<video-id>/
       "score": 92,
       "topic": "Scheitern als Gründer",
       "subtitle_file": "clip_01_warum-90-prozent-scheitern.ass",
-      "crop_mode": "speaker"
+      "crop_mode": "voice"
     }
   ]
 }
@@ -247,7 +251,7 @@ Segment auf mehrere kurze „Seiten“ verteilt.
 | `transcribe.py` | faster-whisper mit Wort-Zeitstempeln; danach Neusegmentierung an Satzenden/Pausen (≤ 7 s, ≤ 84 Zeichen) |
 | `translate.py` | Batches nummerierter Segmente → Claude (Structured Outputs). Fehlende Zeilen werden nachgefragt. Die Wortzeiten der Übersetzung werden auf die Sprechintervalle des Originals verteilt |
 | `select.py` | Claude wählt Clips über **Segment-ids**, damit jeder Schnitt auf einer Segmentgrenze liegt – im Auto-Modus pro Thema. Lange Transkripte werden in überlappende Abschnitte zerlegt. `parse_selection` validiert, zieht Start/Ende auf Satzgrenzen, korrigiert die Länge und filtert Überlappungen |
-| `crop.py` | MediaPipe-Gesichtserkennung mit 8 fps (plus Kacheln für kleine Gesichter in Totalen), FaceLandmarker misst die Mundöffnung jedes Gesichts. Gesichter werden zu Tracks verbunden; wer während Sprache die Lippen am stärksten bewegt, bekommt die Kamera. Danach Median-Glättung und Deadzone-Kamera → zeitabhängige ffmpeg-`crop`-Expression |
+| `crop.py` | MediaPipe-Gesichtserkennung mit 8 fps (plus Kacheln für kleine Gesichter in Totalen), FaceLandmarker misst die Mundöffnung jedes Gesichts. Gesichter werden zu Tracks verbunden; wer während Sprache die Lippen – relativ zur eigenen Ruhe-Mundöffnung – am stärksten bewegt, bekommt die Kamera. Danach Median-Glättung und Deadzone-Kamera → zeitabhängige ffmpeg-`crop`-Expression |
 | `subtitles.py` | Wörter → Seiten (≤ 2 Zeilen) → ein ASS-Event pro Wort mit hervorgehobenem aktivem Wort; Fallback für die Hook-Überschrift als eigener Style oben |
 | `hookcard.py` | rendert die Hook-Überschrift mit Farb-Emojis als PNG (Pillow), das `export.py` mit Fade einblendet |
 | `export.py` | ein ffmpeg-Durchlauf: Schnitt, Crop, Skalierung auf 1080×1920, Untertitel einbrennen, Encoding |
@@ -283,7 +287,8 @@ noch API-Key.
 ## Roadmap
 
 - [x] Aktiver Sprecher: bei mehreren Personen auf den Sprechenden schneiden (Lippenbewegung)
-- [ ] Zusätzlich Audio-Diarisierung, wenn Sprecher im Profil oder außerhalb des Bildes sind
+- [x] Audio-Diarisierung (Stimmabdrücke), auch für Sprecher im Profil
+- [ ] Stimmen über das ganze Video statt pro Clip zuordnen (robuster bei sehr kurzen Einwürfen)
 - [ ] Split-Screen-Layout für Podcasts mit zwei Personen
 - [ ] Blur-Hintergrund statt Crop für Inhalte ohne Personen (Screencasts, Folien)
 - [ ] Emojis und Keyword-Hervorhebung in den Untertiteln
@@ -299,6 +304,9 @@ noch API-Key.
 
 Lade nur Videos herunter und verarbeite nur Inhalte, für die du die Rechte hast oder deren Nutzung
 erlaubt ist. Beachte die Nutzungsbedingungen von YouTube.
+
+Die Modelle für Gesichts- und Sprechererkennung (MediaPipe, WeSpeaker ResNet34) werden beim ersten Lauf
+von ihren offiziellen Quellen geladen und unterliegen deren Lizenzen (siehe jeweilige Modellseite).
 
 ## Lizenz
 

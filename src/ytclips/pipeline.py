@@ -104,10 +104,10 @@ def run(
         stem = f"clip_{i:02d}_{slugify(clip.title)}"
         log.info("[%d/%d] %s (%.1f–%.1f s, %.0f s)", i, len(clips), clip.title, clip.start, clip.end, clip.duration)
 
-        # Sprechintervalle aus dem Original-Transkript: nur dort zählt Lippenbewegung
-        speech = [(w.start, w.end) for w in subtitles.clip_words(transcript, clip.start, clip.end)]
+        # Wörter aus dem Original-Transkript: Sprechpausen, Äußerungen und Stimmanalyse
+        source_words = [(w.start, w.end, w.text) for w in subtitles.clip_words(transcript, clip.start, clip.end)]
         plan = crop.plan_crop(video.path, clip.start, clip.end, info["width"], info["height"], settings.crop,
-                              settings.cache_dir, speech=speech)
+                              settings.cache_dir, words=source_words)
         words = subtitles.clip_words(subtitle_transcript, clip.start, clip.end)
         # Hook-Überschrift bevorzugt als Bild (Farb-Emojis), sonst in der ASS-Datei
         card = None

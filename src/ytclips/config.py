@@ -152,6 +152,9 @@ class CropConfig(BaseModel):
     face_model: str = "full"  # "full" (auch kleine Gesichter) oder "short" (Nahaufnahmen)
     # Aktiven Sprecher über Lippenbewegung erkennen (sonst: größtes Gesicht)
     active_speaker: bool = True
+    # Sprecherwechsel über die Stimme erkennen (Stimmabdrücke, ONNX-Modell ~26 MB); die
+    # Lippen entscheiden dann nur noch, welches Gesicht zu welcher Stimme gehört
+    voice_diarization: bool = True
     # Lippenbewegung braucht eine feinere Abtastung als reines Gesichtstracking
     sample_fps: float = 8.0
     # Neuer Sprecher muss so lange klar dominieren, bevor geschnitten wird

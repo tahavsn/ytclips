@@ -71,7 +71,12 @@ from ytclips.crop import (  # noqa: E402
     assign_tracks,
     choose_speaker,
     merge_detections,
+    follow_voices,
+    map_voices,
     mouth_activity,
+    phrase_starts,
+    speech_scores,
+    stitch_tracks,
 )
 
 FPS = 8
@@ -173,3 +178,144 @@ def test_tiles_only_for_landscape():
     regions = _tiles(1920, 1080)
     assert regions[0] == (0, 0, 1920, 1080) and len(regions) > 4
     assert all(x + w <= 1920 and y + h <= 1080 for x, y, w, h in regions)
+
+
+def test_laughing_listener_with_open_mouth_does_not_steal_the_camera():
+    # Rechts lacht jemand mit weit offenem Mund – absolut bewegen sich seine Lippen doppelt
+    # so stark wie die des Sprechers links. Relativ zur Ruheöffnung spricht aber links.
+    frames = make_frames(6, {
+        300: lambda i, t: 0.05 + 0.05 * math.sin(i * 1.7),
+        1500: lambda i, t: 0.35 + 0.12 * math.sin(i * 1.3),
+    })
+    assign_tracks(frames)
+    raw = mouth_activity(frames)[20]
+    assert raw[1] > 1.5 * raw[0]
+    samples, cuts = choose_speaker(frames)
+    assert not cuts and {x for _, x in samples} == {300}
+
+
+def test_after_camera_cut_the_talking_face_wins_over_a_big_unmeasurable_one():
+    # Nach einem Schnitt: großes Gesicht im Profil (keine Lippen messbar) und ein kleineres,
+    # das erst kurz nach dem Schnitt zu sprechen beginnt. Die Kamera nimmt das sprechende –
+    # und bleibt nicht am großen hängen, nur weil im Moment des Schnitts niemand sprach.
+    frames = make_frames(2, {300: lambda i, t: talking(i)})
+    for i in range(16, 64):
+        t = i / FPS
+        frames.append((t, [FaceObs(cx=1700, cy=400, size=160, mouth=None),
+                           FaceObs(cx=900, cy=400, size=80, mouth=talking(i) if t >= 3.5 else 0.05)]))
+    assign_tracks(frames)
+    samples, _ = choose_speaker(frames)
+    assert {x for t, x in samples if t >= 2.6} == {900}
+
+
+def test_phrase_starts_split_at_pauses_and_sentence_ends():
+    words = [(0.0, 0.3, "Ja,"), (0.35, 0.6, "genau."), (0.65, 0.9, "Bei"), (0.95, 1.2, "Google"),
+             (1.8, 2.0, "Und"), (2.05, 2.3, "dann")]
+    assert phrase_starts(words) == [0.0, 0.65, 1.8]
+
+
+def test_speaker_cut_is_moved_back_to_the_start_of_the_phrase():
+    # Rechts beginnt bei 4 s zu sprechen, ist aber bis 5.5 s im Profil (keine Lippen messbar)
+    # – wie ein stiller Zuhörer, der immer im Profil sitzt. Die Messung erkennt ihn erst
+    # spät; der Schnitt soll trotzdem bei 4 s liegen.
+    frames = make_frames(10, {
+        300: lambda i, t: talking(i) if t < 3.8 else 0.05,
+        1500: lambda i, t: None if 4 <= t < 5.5 else (talking(i) if t >= 4 else 0.05),
+        1800: lambda i, t: None,
+    })
+    assign_tracks(frames)
+    speech = [(0.0, 3.8), (4.0, 10.0)]
+    _, late = choose_speaker(frames, speech)
+    samples, cuts = choose_speaker(frames, speech, phrases=[0.0, 4.0])
+    assert min(late) > 5.0
+    assert len(cuts) == 1 and 4.0 <= next(iter(cuts)) <= 4.2
+    assert {x for t, x in samples if t >= 4.2} == {1500}
+
+
+def test_cut_is_not_moved_back_over_the_previous_speaker():
+    # Ohne Pause zwischen den Sprechern liegt der Äußerungsbeginn noch beim alten Sprecher –
+    # dann nur bis zu dessen letztem nachweisbaren Wort zurück.
+    frames = make_frames(10, {
+        300: lambda i, t: talking(i) if t < 5 else 0.05,
+        1500: lambda i, t: talking(i) if t >= 5 else 0.05,
+    })
+    assign_tracks(frames)
+    samples, cuts = choose_speaker(frames, [(0.0, 10.0)], phrases=[0.0, 3.0])
+    assert len(cuts) == 1 and next(iter(cuts)) >= 4.5
+    assert {x for t, x in samples if t < 4.5} == {300}
+
+
+# --------------------------------------------------------------------------- Stimme -> Gesicht
+
+
+def laughing(i: int) -> float:
+    """Lachen: weit offener Mund, der sich stark bewegt."""
+    return 0.35 + 0.12 * math.sin(i * 1.3)
+
+
+def voice_plan(frames, turns):
+    assign_tracks(frames)
+    activity = mouth_activity(frames)
+    mapping = map_voices(frames, turns, activity, speech_scores(frames, activity))
+    return mapping
+
+
+def test_stitch_tracks_joins_fragments_of_the_same_person():
+    frames = make_frames(4, {300: silent, 1500: silent})
+    for t, faces in frames:
+        if t >= 2:  # Person links lehnt sich vor -> Detektor liefert eine versetzte Box
+            faces[0].cx = 360
+    # Übergang mit Doppel-Erkennung (alte und neue Box gleichzeitig)
+    frames[16][1].append(FaceObs(cx=300, cy=400, size=80))
+    assign_tracks(frames)
+    assert len({f.track for _, faces in frames for f in faces if f.cx < 1000}) == 2
+    stitch_tracks(frames)
+    ids = {f.track for _, faces in frames for f in faces if f.cx < 1000}
+    assert len(ids) == 1
+    assert all(sum(f.cx < 1000 for f in faces) == 1 for _, faces in frames)
+
+
+def test_voice_is_mapped_to_the_face_whose_lips_lead():
+    # Stimme 0 (0–5 s) gehört links, Stimme 1 (5–10 s) rechts
+    frames = make_frames(10, {
+        300: lambda i, t: talking(i) if t < 5 else 0.05,
+        1500: lambda i, t: talking(i) if t >= 5 else 0.05,
+    })
+    mapping = voice_plan(frames, [(0.0, 5.0, 0), (5.0, 10.0, 1)])
+    left = frames[0][1][0].track
+    right = frames[0][1][1].track
+    assert mapping == {0: [left], 1: [right]}
+
+
+def test_laughing_listener_does_not_get_the_voice_of_a_speaker_in_profile():
+    # Rechts spricht im Profil (keine Lippen messbar), links lacht die ganze Zeit
+    frames = make_frames(10, {300: lambda i, t: laughing(i) if 3 <= t < 6 else 0.05, 1500: lambda i, t: None})
+    mapping = voice_plan(frames, [(0.0, 10.0, 0)])
+    assert mapping == {0: [frames[0][1][1].track]}
+
+
+def test_camera_follows_the_voice_and_cuts_at_the_turn_start():
+    frames = make_frames(10, {
+        300: lambda i, t: talking(i) if t < 5 else 0.05,
+        1500: lambda i, t: talking(i) if t >= 5 else 0.05,
+    })
+    assign_tracks(frames)
+    samples, cuts = choose_speaker(frames, [(0.0, 4.9), (5.0, 10.0)], turns=[(0.0, 4.9, 0), (5.0, 10.0, 1)])
+    assert cuts == {5.0}
+    assert {x for t, x in samples if t < 5} == {300} and {x for t, x in samples if t >= 5} == {1500}
+
+
+def test_camera_holds_on_speaker_hidden_by_an_overlay():
+    # Links spricht; 3–7 s verdeckt eine Einblendung sein Gesicht, rechts zuckt kurz
+    frames = make_frames(10, {300: lambda i, t: talking(i), 1500: silent})
+    for t, faces in frames:
+        if 3 <= t < 7:
+            faces.pop(0)
+    assign_tracks(frames)
+    mapping = {0: [frames[0][1][0].track]}
+    # Zweites Bruchstück desselben Gesichts nach der Einblendung
+    after = {f.track for t, faces in frames if t >= 7 for f in faces if f.cx < 1000}
+    mapping[0] += sorted(after - set(mapping[0]))
+    right = frames[0][1][1].track
+    chosen, cuts = follow_voices(frames, [(0.0, 10.0, 0)], mapping, [right] * len(frames))
+    assert right not in chosen and not cuts

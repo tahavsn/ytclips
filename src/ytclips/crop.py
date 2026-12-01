@@ -23,6 +23,7 @@ import os
 import statistics
 import sys
 import urllib.request
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,8 +50,33 @@ LANDMARK_MARGIN = 2.2  # Ausschnitt um ein Gesicht für den Landmarker (x Gesich
 LANDMARK_INPUT = 192  # Gesichtsausschnitte werden auf diese Kantenlänge skaliert
 # Unterhalb dieser Lippenbewegung spricht niemand sichtbar (Rauschen der Landmarks)
 MIN_ACTIVITY = 0.008
+# Deutliches Sprechen – nötig, um einen Sprecher abzulösen, dessen Lippen nicht messbar sind
+STRONG_ACTIVITY = 0.010
+# Ruhe-Mundöffnung wird um diesen Wert ergänzt, bevor sie die Lippenbewegung teilt (siehe
+# `speech_scores`) – verhindert, dass winzige Öffnungen (Profil, Rauschen) explodieren
+MOUTH_BASE = 0.04
 TRANSITION = 0.35  # Sekunden für einen Kameraschwenk
+# So lange darf der Detektor den aktuellen Sprecher verlieren (ohne Kameraschnitt), bevor
+# ein anderer übernimmt – Gesichter im Profil werden oft nur in jedem zweiten Frame gefunden
+LOST_SECONDS = 2.0
 CUT_THRESHOLD = 0.25  # Sprung > 25 % der Bildbreite = Szenenwechsel -> harter Schnitt
+# Pause zwischen zwei Wörtern, ab der eine neue Äußerung beginnt (möglicher Sprecherwechsel)
+PHRASE_PAUSE = 0.3
+# So weit darf ein Sprecherschnitt auf den Beginn der Äußerung vorverlegt werden. Die
+# Lippenmessung erkennt den neuen Sprecher erst verzögert (Messfenster, Hysterese, Profil-
+# ansicht beim Zuwenden) – ohne Vorverlegung sieht man die ersten Worte beim Falschen.
+MAX_BACKDATE = 2.5
+ACTIVITY_WINDOW = 0.6  # Lippenbewegung wird über ±so viele Sekunden gemittelt
+# Stimme -> Gesicht (siehe `map_voices`): Anteil der Lippen-Führung, ab dem ein Gesicht als
+# Sprecher einer Stimme gilt
+MIN_LEAD_SHARE = 0.5
+OWN_VOICE_RATIO = 0.5
+# Typische relative Lippenbewegung beim Sprechen liegt bei 0,2–0,8; darunter wird nur
+# gelächelt, genickt oder mitgemurmelt
+MIN_SPEAKING = 0.18
+VOICE_HOLD = 4.0  # so lange bleibt die Kamera beim Gesicht der Stimme, wenn es verschwindet
+# Gesicht gilt als "nicht messbar", wenn höchstens dieser Anteil seiner Samples Lippen hat
+MAX_HIDDEN_MEASURED = 0.3
 
 
 @dataclass
@@ -236,17 +262,89 @@ def assign_tracks(frames: Frames, max_gap: float = 1.5) -> int:
     return next_id
 
 
-def mouth_activity(frames: Frames, window: float = 0.6, max_step: float = 0.35) -> list[dict[int, float]]:
+def stitch_tracks(frames: Frames, max_gap: float = 1.5, max_overlap: float = 0.5) -> int:
+    """Verbindet Track-Bruchstücke derselben Person. Gibt die Anzahl der Verbindungen zurück.
+
+    Lehnt sich jemand vor oder liefert der Detektor kurz eine zweite Box (Kachel + Vollbild),
+    reißt der Track ab und die Person läuft unter neuer id weiter – samt verlorener
+    Lippen-Historie. Beginnt ein Track kurz nach dem Ende (oder höchstens `max_overlap`
+    Sekunden vor dem Ende) eines anderen an fast derselben Stelle, ist es dieselbe Person.
+    In Überlappungs-Samples bleibt nur die Beobachtung des neuen Tracks.
+    """
+    span: dict[int, list] = {}  # id -> [erste t, letzte t, erste Obs, letzte Obs]
+    for t, faces in frames:
+        for f in faces:
+            if f.track not in span:
+                span[f.track] = [t, t, f, f]
+            span[f.track][1], span[f.track][3] = t, f
+    rename: dict[int, int] = {}
+    continued: set[int] = set()
+    for tid in sorted(span, key=lambda k: span[k][0]):
+        first_t, _, first, _ = span[tid]
+        best = None
+        for oid, (o_first, o_last, _, last) in span.items():
+            if oid == tid or oid in continued or o_first >= first_t:
+                continue
+            if not (first_t - max_gap <= o_last <= first_t + max_overlap):
+                continue
+            dist = abs(first.cx - last.cx) + abs(first.cy - last.cy)
+            if dist < max(first.size, last.size) and (best is None or dist < best[0]):
+                best = (dist, oid)
+        if best is not None:
+            continued.add(best[1])
+            rename[tid] = best[1]
+    if not rename:
+        return 0
+
+    def root(tid: int) -> int:
+        while tid in rename:
+            tid = rename[tid]
+        return tid
+
+    for idx, (t, faces) in enumerate(frames):
+        by_root: dict[int, FaceObs] = {}
+        for f in faces:
+            r = root(f.track)
+            # Überlappung: die jüngere Beobachtung (neuer Track) gewinnt
+            if r not in by_root or span[f.track][0] > span[by_root[r].track][0]:
+                by_root[r] = f
+        for r, f in by_root.items():
+            f.track = r
+        frames[idx] = (t, list(by_root.values()))
+    return len(rename)
+
+
+def _despike(pts: list[tuple[float, float]], max_step: float) -> list[tuple[float, float]]:
+    """Median über drei aufeinanderfolgende Messungen: entfernt einzelne Ausreißer.
+
+    Dreht jemand den Kopf, liefert der Landmarker für einzelne Frames eine weit offene
+    Mundöffnung, obwohl der Mund geschlossen bleibt – jeder Ausreißer erzeugt zwei große
+    Änderungen und lässt Zuhörer "sprechen". Echtes Sprechen hält die Öffnung über mehrere
+    Messungen und übersteht den Median.
+    """
+    out = []
+    for k, (t, m) in enumerate(pts):
+        nb = [pts[j][1] for j in (k - 1, k, k + 1)
+              if 0 <= j < len(pts) and abs(pts[j][0] - t) <= max_step]
+        out.append((t, statistics.median(nb) if len(nb) == 3 else m))
+    return out
+
+
+def mouth_activity(frames: Frames, window: float = ACTIVITY_WINDOW, max_step: float = 0.35,
+                   despike: bool = False) -> list[dict[int, float]]:
     """Lippenbewegung pro Sample und Track: mittlere |Änderung der Mundöffnung| im Fenster ±window.
 
     Sprechende bewegen die Lippen ständig, Zuhörende kaum – die Änderung ist robuster als
     die Öffnung selbst (manche Menschen haben den Mund in Ruhe leicht offen).
+    `despike`: einzelne Ausreißer vorher entfernen (siehe `_despike`).
     """
     series: dict[int, list[tuple[float, float]]] = {}
     for t, faces in frames:
         for f in faces:
             if f.mouth is not None:
                 series.setdefault(f.track, []).append((t, f.mouth))
+    if despike:
+        series = {tid: _despike(pts, max_step) for tid, pts in series.items()}
     # Änderungen zwischen aufeinanderfolgenden Messungen desselben Tracks
     deltas: dict[int, list[tuple[float, float]]] = {
         tid: [((t0 + t1) / 2, abs(m1 - m0)) for (t0, m0), (t1, m1) in zip(pts, pts[1:]) if t1 - t0 <= max_step]
@@ -263,8 +361,59 @@ def mouth_activity(frames: Frames, window: float = 0.6, max_step: float = 0.35) 
     return out
 
 
+def speech_scores(frames: Frames, activity: list[dict[int, float]]) -> list[dict[int, float]]:
+    """Lippenbewegung relativ zur typischen Mundöffnung des Tracks ("Modulation").
+
+    Lachende oder grinsende Zuhörer haben den Mund weit offen und bewegen ihn dabei
+    stark – absolut oft mehr als der eigentliche Sprecher (vor allem, wenn der klein oder
+    im Halbprofil zu sehen ist). Sprechen heißt dagegen: Der Mund öffnet und schließt sich
+    ständig um eine kleine Ruheöffnung. Teilt man die Bewegung durch die mittlere Öffnung
+    des Tracks (Median über den ganzen Clip), liegt der Sprecher zuverlässig vorn. Der
+    Median über den ganzen Track ist robuster als ein kurzes Fenster – bei Gesichtern im
+    Halbprofil gibt es nur wenige, teils verrauschte Messungen.
+    """
+    openings: dict[int, list[float]] = {}
+    for _, faces in frames:
+        for f in faces:
+            if f.mouth is not None:
+                openings.setdefault(f.track, []).append(f.mouth)
+    base = {tid: statistics.median(ms) for tid, ms in openings.items()}
+    return [{tid: act / (base.get(tid, 0.0) + MOUTH_BASE) for tid, act in scores.items()} for scores in activity]
+
+
+def speaker_by_elimination(faces: list[FaceObs], raw: dict[int, float]) -> int | None:
+    """Wer spricht, wenn keine messbaren Lippen sich bewegen?
+
+    Im Profil findet der FaceLandmarker keine Lippen – solche Sprecher sind für die
+    Lippenmessung unsichtbar. Läuft laut Transkript gerade Sprache, sind aber alle
+    messbaren Gesichter still, muss der Sprecher eines der nicht messbaren sein. Gibt es
+    genau ein solches (ausreichend großes) Gesicht, ist es der Sprecher.
+    """
+    if max(raw.values(), default=0.0) >= MIN_ACTIVITY:
+        return None
+    biggest = max(f.size for f in faces)
+    unmeasured = [f for f in faces if f.track not in raw and f.size >= 0.6 * biggest]
+    return unmeasured[0].track if len(unmeasured) == 1 else None
+
+
 def is_speaking(t: float, speech: list[tuple[float, float]], pad: float = 0.25) -> bool:
     return any(s - pad <= t <= e + pad for s, e in speech)
+
+
+def phrase_starts(words: list[tuple[float, float, str]], pause: float = PHRASE_PAUSE) -> list[float]:
+    """Beginn jeder Äußerung: erstes Wort, nach einer Sprechpause oder nach einem Satzende.
+
+    Sprecherwechsel fallen praktisch immer auf solche Grenzen – dorthin wird ein Schnitt
+    zurückverlegt (siehe `choose_speaker`).
+    """
+    starts: list[float] = []
+    prev_end: float | None = None
+    prev_text = ""
+    for start, end, text in words:
+        if prev_end is None or start - prev_end >= pause or prev_text.rstrip().endswith((".", "?", "!", "…")):
+            starts.append(start)
+        prev_end, prev_text = end, text
+    return starts
 
 
 def choose_speaker(
@@ -273,6 +422,8 @@ def choose_speaker(
     switch_after: float = 0.8,
     min_shot: float = 1.5,
     dominance: float = 1.5,
+    phrases: list[float] | None = None,
+    turns: list[tuple[float, float, int]] | None = None,
 ) -> tuple[list[tuple[float, float | None]], set[float]]:
     """Bestimmt pro Sample die x-Mitte des aktiven Sprechers.
 
@@ -280,30 +431,53 @@ def choose_speaker(
     an denen auf einen anderen Sprecher geschnitten wird.
 
     - Ein Track "führt", wenn seine Lippenbewegung während Sprache über `MIN_ACTIVITY` liegt
-      und mindestens `dominance`-mal so groß ist wie die des Zweitplatzierten.
+      und – relativ zur eigenen Mundöffnung (siehe `speech_scores`) – mindestens
+      `dominance`-mal so groß ist wie die des Zweitplatzierten. So gewinnt der Sprecher
+      auch gegen Zuhörer, die mit offenem Mund lachen. Sind alle messbaren Lippen still,
+      obwohl gesprochen wird, führt das einzige nicht messbare Gesicht (Sprecher im Profil,
+      siehe `speaker_by_elimination`).
     - Gewechselt wird erst, wenn ein anderer Track `switch_after` Sekunden am Stück führt;
       der Schnitt wird auf den Beginn dieser Phase vorverlegt (die Analyse läuft offline).
     - Vertrauensvorschuss: Ist der aktuelle Sprecher sichtbar, aber nicht messbar (z. B. im
       Profil – dann findet der Landmarker keine Lippen), zählt das nicht als Beleg für einen
       Wechsel. Sonst würde die Kamera genau dann wegspringen, wenn er sich zur Seite dreht.
+      Das gilt nur, wenn seine Lippen vorher schon einmal nachweislich geführt haben.
     - Nach einem Schnitt bleibt die Einstellung mindestens `min_shot` Sekunden.
-    - Verschwindet der aktuelle Track (Kameraschnitt), übernimmt der beste sichtbare.
+    - Start und Kameraschnitt (aktueller Track verschwindet): Es übernimmt, wer in den
+      folgenden Sekunden am häufigsten führt – nicht einfach der erste Treffer, sonst bleibt
+      die Kamera an einem kurz lachenden Zuhörer hängen.
+    - `turns` (Sprecher-Turns aus der Stimmanalyse, siehe `voice.speaker_turns`): Dann
+      entscheidet die Stimme, wann gewechselt wird, und die Lippenbewegung nur, welches
+      Gesicht zu welcher Stimme gehört (`map_voices`, `follow_voices`). Die reine
+      Lippen-Logik oben bleibt Rückfallebene für Stimmen ohne sichtbares Gesicht.
+    - `phrases` (Beginn der Äußerungen, siehe `phrase_starts`): Ein Sprecherschnitt wird auf
+      den Beginn der Äußerung vorverlegt, in der der neue Sprecher übernommen hat – höchstens
+      `MAX_BACKDATE` Sekunden und nie über einen Moment hinweg, in dem der bisherige
+      Sprecher noch nachweislich geführt hat.
     """
     if not frames:
         return [], set()
     activity = mouth_activity(frames)
+    steady = mouth_activity(frames, despike=True)
+    relative = speech_scores(frames, activity)
     times = [t for t, _ in frames]
 
     # 1. Führenden Track pro Sample bestimmen (None = unklar / niemand spricht)
     leaders: list[int | None] = []
-    for (t, faces), scores in zip(frames, activity):
+    # Erste Führung per Lippenmessung (nicht per Ausschlussverfahren) – nur sie begründet
+    # den Vertrauensvorschuss in `evidence`
+    first_lead: dict[int, float] = {}
+    for (t, faces), raw, scores in zip(frames, activity, relative):
         leader = None
         if scores and (speech is None or is_speaking(t, speech)):
             ranked = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
             best_tid, best = ranked[0]
             second = ranked[1][1] if len(ranked) > 1 else 0.0
-            if best >= MIN_ACTIVITY and best >= dominance * second:
+            if raw[best_tid] >= MIN_ACTIVITY and best >= dominance * second:
                 leader = best_tid
+                first_lead.setdefault(leader, t)
+        if leader is None and speech is not None and faces and is_speaking(t, speech):
+            leader = speaker_by_elimination(faces, raw)
         leaders.append(leader)
 
     def visible(i: int) -> dict[int, FaceObs]:
@@ -313,17 +487,46 @@ def choose_speaker(
         """Belegt Sample j einen Wechsel von `cur` zu `cand`?"""
         if leaders[j] != cand:
             return False
-        return cur not in visible(j) or cur in activity[j]
+        # Vertrauensvorschuss nur für jemanden, dessen Lippen schon nachweislich gesprochen
+        # haben – nicht für ein Gesicht, das nur mangels Sprecher (Notlösung) oder per
+        # Ausschlussverfahren gewählt wurde. Wer dauerhaft im Profil sitzt, könnte sonst nie
+        # abgelöst werden, egal wie deutlich ein anderer spricht.
+        earned = first_lead.get(cur, float("inf")) <= times[j]
+        if not present(j, cur) or cur in activity[j]:
+            return True
+        if earned:
+            return False
+        # Gegen einen unmessbaren Sprecher (Ausschlussverfahren) reicht kein Lippenzucken
+        # eines Zuhörers (Nicken, Kopfdrehen, "mhm") – nur deutliches, anhaltendes Sprechen
+        return steady[j].get(cand, 0.0) >= STRONG_ACTIVITY
 
-    def fallback(i: int) -> int | None:
-        """Ohne klaren Sprecher: größtes sichtbares Gesicht."""
+    def present(j: int, tid: int | None, slack: float = 0.5) -> bool:
+        """Im Bild – oder nur kurz vom Detektor verloren (Profil, Hand vorm Gesicht)?"""
+        k = j
+        while k >= 0 and times[j] - times[k] <= slack:
+            if tid in visible(k):
+                return True
+            k -= 1
+        return False
+
+    def pick(i: int, horizon: float = 3.0) -> int | None:
+        """Neue Einstellung: wer in den nächsten Sekunden am häufigsten führt (und jetzt
+        sichtbar ist) – nicht einfach der erste Treffer; sonst das größte Gesicht."""
+        vis = visible(i)
+        votes = Counter(tid for t, tid in zip(times[i:], leaders[i:])
+                        if t - times[i] <= horizon and tid in vis)
+        if votes:
+            return votes.most_common(1)[0][0]
         faces = frames[i][1]
         return max(faces, key=lambda f: f.size).track if faces else None
 
+    first_seen: dict[int, float] = {}
+    for t, faces in frames:
+        for f in faces:
+            first_seen.setdefault(f.track, t)
+
     # 2. Mit Hysterese einen Track pro Sample festlegen
-    current: int | None = next((tid for tid in leaders if tid is not None), None)
-    if current is None or current not in visible(0):
-        current = leaders[0] if leaders[0] is not None else fallback(0)
+    current = pick(0)
     chosen: list[int | None] = []
     cuts: set[float] = set()
     shot_start = times[0]
@@ -334,9 +537,12 @@ def choose_speaker(
         vis = visible(i)
         if current in vis:
             last_seen = t
-        elif t - last_seen > 0.5 and vis:
-            # Aktueller Sprecher nicht mehr im Bild (z. B. Kameraschnitt)
-            current = leaders[i] if leaders[i] in vis else fallback(i)
+        elif vis and (t - last_seen > LOST_SECONDS
+                      or (t - last_seen > 0.5 and all(first_seen[tid] > last_seen for tid in vis))):
+            # Aktueller Sprecher nicht mehr im Bild: Kameraschnitt (alle Gesichter sind neu)
+            # oder dauerhaft verschwunden. Setzt der Detektor nur kurz aus, während die
+            # anderen weiter im Bild sind, bleibt die Kamera bei ihm.
+            current = pick(i)
             shot_start = last_seen = t
         cand = leaders[i]
         if cand is not None and cand != current and t - shot_start >= min_shot and evidence(i, cand, current):
@@ -356,6 +562,15 @@ def choose_speaker(
         chosen.append(current)
         i += 1
 
+    if phrases:
+        cuts = _backdate_cuts(times, leaders, chosen, cuts, phrases, min_shot)
+
+    if turns:
+        mapping = map_voices(frames, turns, activity, relative)
+        if mapping:
+            log.debug("Stimmen -> Tracks: %s", mapping)
+            chosen, cuts = follow_voices(frames, turns, mapping, chosen)
+
     # 3. Track -> x-Position (bei kurzzeitig fehlender Erkennung: letzte bekannte)
     samples: list[tuple[float, float | None]] = []
     last_x: dict[int, float] = {}
@@ -365,6 +580,190 @@ def choose_speaker(
         tid = chosen[idx]
         samples.append((t, last_x.get(tid) if tid is not None else None))
     return samples, cuts
+
+
+def _backdate_cuts(
+    times: list[float],
+    leaders: list[int | None],
+    chosen: list[int | None],
+    cuts: set[float],
+    phrases: list[float],
+    min_shot: float,
+) -> set[float]:
+    """Verlegt Sprecherschnitte auf den Beginn der Äußerung des neuen Sprechers (in place
+    für `chosen`). Siehe `choose_speaker`."""
+    index = {t: i for i, t in enumerate(times)}
+    out: set[float] = set()
+    prev_cut = times[0]
+    for c in sorted(cuts):
+        i = index[c]
+        new, old = chosen[i], chosen[i - 1] if i > 0 else None
+        start = max((p for p in phrases if c - MAX_BACKDATE <= p <= c), default=None)
+        j = i
+        if start is not None:
+            # Führt der Alte noch mitten in dieser Äußerung, gehört ihr Anfang ihm: dann nur
+            # bis nach seinem letzten Beleg. (Kurz nach dem Beginn zählt das nicht – die
+            # Lippenmessung mittelt über ±ACTIVITY_WINDOW und hinkt nach.)
+            old_led = [times[k] for k in range(i) if times[k] >= start + ACTIVITY_WINDOW and leaders[k] == old]
+            floor = max(old_led) + 1e-6 if old_led else start - 0.05
+            while (j > 0 and times[j - 1] >= floor and times[j - 1] - prev_cut >= min_shot
+                   and chosen[j - 1] == old):
+                j -= 1
+        for k in range(j, i):
+            chosen[k] = new
+        out.add(times[j])
+        prev_cut = times[j]
+    return out
+
+
+# --------------------------------------------------------------------------- Stimme -> Gesicht
+
+
+def _voice_at(turns: list[tuple[float, float, int]], t: float, pad: float = 0.2) -> int | None:
+    for s, e, v in turns:
+        if s - pad <= t <= e + pad:
+            return v
+    return None
+
+
+def map_voices(
+    frames: Frames,
+    turns: list[tuple[float, float, int]],
+    activity: list[dict[int, float]],
+    relative: list[dict[int, float]],
+) -> dict[int, list[int]]:
+    """Ordnet jeder Stimme (aus `voice.speaker_turns`) die Gesichts-Tracks zu, die sprechen.
+
+    - Lippen-Führung: Ein Track gehört zu einer Stimme, wenn er in mindestens
+      `MIN_LEAD_SHARE` der Samples, in denen sie spricht und er messbar ist, die stärkste
+      (relative) Lippenbewegung hat. Sprecher liegen hier bei 60–99 %, Zuhörer – auch
+      lachende – darunter. Gezählt wird über den ganzen Clip, nicht pro Moment.
+    - Wer nur mitredet, weil er ohnehin viel lacht, fällt durch: Die eigene Stimme ist die,
+      bei der sich die Lippen eines Tracks am stärksten bewegen; Stimmen, bei denen er
+      weniger als `OWN_VOICE_RATIO` davon (oder absolut weniger als `MIN_SPEAKING`) zeigt,
+      gehören jemand anderem. Das zählt vor
+      allem, wenn der eigentliche Sprecher im Profil sitzt und gar nicht messbar ist.
+    - Ein Track darf mehrere Stimmen haben (wer jemanden zitiert, verstellt die Stimme), eine
+      Stimme mehrere Tracks, solange diese nie gleichzeitig im Bild sind (Kameraschnitt).
+    - Ausschlussverfahren: Hat keine messbare Person die Stimme, gehört sie dem Gesicht, das
+      während ihrer Sätze im Bild, aber kaum messbar ist – wer dauerhaft im Profil sitzt.
+    """
+    voices = sorted({v for *_, v in turns})
+    visible: dict[int, dict[int, int]] = {}  # Stimme -> Track -> sichtbare Samples
+    measured: dict[int, dict[int, int]] = {}  # Stimme -> Track -> messbare Samples
+    leads: dict[int, dict[int, int]] = {}  # Stimme -> Track -> Samples mit Lippen-Führung
+    moves: dict[int, dict[int, list[float]]] = {}  # Track -> Stimme -> rel. Lippenbewegung
+    span: dict[int, list[float]] = {}  # Track -> [erste, letzte] Zeit
+    n_voice: dict[int, int] = {}
+    for i, (t, faces) in enumerate(frames):
+        for f in faces:
+            span.setdefault(f.track, [t, t])[1] = t
+        v = _voice_at(turns, t, pad=0.0)
+        if v is None:
+            continue
+        n_voice[v] = n_voice.get(v, 0) + 1
+        for f in faces:
+            visible.setdefault(v, {}).setdefault(f.track, 0)
+            visible[v][f.track] += 1
+            if f.track in relative[i]:
+                measured.setdefault(v, {}).setdefault(f.track, 0)
+                measured[v][f.track] += 1
+                moves.setdefault(f.track, {}).setdefault(v, []).append(relative[i][f.track])
+        if relative[i]:
+            best = max(relative[i], key=relative[i].get)
+            if activity[i][best] >= MIN_ACTIVITY:
+                leads.setdefault(v, {}).setdefault(best, 0)
+                leads[v][best] += 1
+
+    def overlaps(a: int, b: int) -> bool:
+        return min(span[a][1], span[b][1]) - max(span[a][0], span[b][0]) > 1.0
+
+    # Typische Lippenbewegung pro Track und Stimme; die eigene Stimme ist die, bei der sich
+    # die Lippen am stärksten bewegen
+    typical = {k: {v: statistics.median(xs) for v, xs in per.items() if len(xs) >= 8} for k, per in moves.items()}
+
+    def own_voice(k: int, v: int) -> bool:
+        level = typical.get(k, {}).get(v, 0.0)
+        peak = max(typical.get(k, {}).values(), default=0.0)
+        return level >= MIN_SPEAKING and level >= OWN_VOICE_RATIO * peak
+
+    mapping: dict[int, list[int]] = {}
+    for v in voices:
+        n = n_voice.get(v, 0)
+        if not n:
+            continue
+        cands = []
+        for k, m in measured.get(v, {}).items():
+            if m >= max(8, 0.25 * visible[v][k]):
+                share = leads.get(v, {}).get(k, 0) / m
+                if share >= MIN_LEAD_SHARE and own_voice(k, v):
+                    cands.append((share, k))
+        owners: list[int] = []
+        for _, k in sorted(cands, reverse=True):
+            if not any(overlaps(k, o) for o in owners):
+                owners.append(k)
+        if not owners:
+            # Ausschlussverfahren auf Stimmebene
+            hidden = [k for k, c in visible.get(v, {}).items()
+                      if c >= 0.5 * n and measured.get(v, {}).get(k, 0) < MAX_HIDDEN_MEASURED * c]
+            if hidden:
+                owners = [min(hidden, key=lambda k: measured.get(v, {}).get(k, 0) / visible[v][k])]
+        if owners:
+            mapping[v] = owners
+    return mapping
+
+
+def follow_voices(
+    frames: Frames,
+    turns: list[tuple[float, float, int]],
+    mapping: dict[int, list[int]],
+    fallback: list[int | None],
+) -> tuple[list[int | None], set[float]]:
+    """Kamera folgt der Stimme: pro Sample der Track des aktiven Sprechers, Schnitte genau
+    am Beginn seines Turns. In Pausen bleibt die Einstellung.
+
+    Verschwindet das Gesicht des Sprechers, taucht später aber wieder auf (eingeblendetes
+    Bild, Hand vorm Gesicht, Detektor-Aussetzer – auch unter neuer Track-id), bleibt die
+    Kamera an seiner letzten Position. Erst wenn es endgültig weg ist (Kameraschnitt) oder die Stimme keinem
+    Gesicht zugeordnet ist, entscheidet die Lippenmessung (`fallback`).
+    """
+    span: dict[int, list[float]] = {}
+    for t, faces in frames:
+        for f in faces:
+            span.setdefault(f.track, [t, t])[1] = t
+
+    def alive(k: int | None, t: float, hold: float = LOST_SECONDS) -> bool:
+        return k is not None and k in span and span[k][0] - 0.5 <= t <= span[k][1] + hold
+
+    chosen: list[int | None] = []
+    cuts: set[float] = set()
+    current: int | None = None
+    for i, (t, faces) in enumerate(frames):
+        visible = {f.track for f in faces}
+        v = _voice_at(turns, t, pad=0.0)
+        if v is not None:
+            mine = mapping.get(v, [])
+            # Die Stimme beweist, dass ihr Sprecher noch da ist – länger halten als ohne Ton
+            owners = sorted((k for k in mine if alive(k, t, VOICE_HOLD)), key=lambda k: k not in visible)
+            before = [k for k in mine if span[k][1] < t]
+            if owners:
+                target = owners[0]
+            elif before and any(span[k][0] > t for k in mine):
+                # Gesicht verdeckt, kommt aber (als neuer Track) wieder: Position halten
+                target = max(before, key=lambda k: span[k][1])
+            else:
+                target = fallback[i]
+        else:
+            target = current if alive(current, t) else fallback[i]
+        if not faces and current is not None:
+            target = current  # nichts im Bild (Vollbild-Einblendung): Einstellung halten
+        # Wechsel zwischen Bruchstücken derselben Person ist kein Schnitt
+        same_person = any(target in ks and current in ks for ks in mapping.values())
+        if current is not None and target != current and not same_person:
+            cuts.add(t)
+        current = target
+        chosen.append(current)
+    return chosen, cuts
 
 
 # --------------------------------------------------------------------------- Erkennung
@@ -530,11 +929,13 @@ def _quiet_native_stderr() -> Iterator[None]:
 
 
 def plan_crop(video: Path, start: float, end: float, width: int, height: int, cfg: CropConfig,
-              cache_root: Path, speech: list[tuple[float, float]] | None = None) -> CropPlan:
+              cache_root: Path, words: list[tuple[float, float, str]] | None = None) -> CropPlan:
     """Erstellt den Crop-Plan; fällt bei Problemen still auf Center-Crop zurück.
 
-    `speech`: Sprechintervalle relativ zum Clipstart (aus den Wort-Zeitstempeln). Nur in
-    diesen Momenten zählt Lippenbewegung – Kauen oder Lachen in Pausen wird ignoriert.
+    `words`: Wörter (Start, Ende, Text) relativ zum Clipstart aus dem Original-Transkript.
+    Daraus entstehen die Sprechintervalle (nur dort zählt Lippenbewegung – Kauen oder Lachen
+    in Pausen wird ignoriert), die Äußerungsgrenzen (siehe `phrase_starts`) und – zusammen
+    mit dem Ton – die Sprecher-Turns (siehe `voice.speaker_turns`).
     """
     plan = center_plan(width, height)
     if not cfg.face_tracking or plan.crop_w >= width:
@@ -555,14 +956,28 @@ def plan_crop(video: Path, start: float, end: float, width: int, height: int, cf
         log.info("Kaum Gesichter erkannt (%d/%d Samples) – nutze Center-Crop.", hits, len(frames))
         return plan
 
+    speech = [(s, e) for s, e, _ in words] if words is not None else None
+    phrases = phrase_starts(words) if words else None
+    turns = None
+    if words and cfg.active_speaker and cfg.voice_diarization:
+        from . import voice
+
+        try:
+            turns = voice.speaker_turns(video, start, end, words, cache_root)
+            log.info("Stimmanalyse: %d Stimme(n), %d Sprecher-Turns.", len({v for *_, v in turns}), len(turns))
+        except Exception as exc:  # Modell-Download, onnxruntime fehlt, …
+            log.warning("Stimmanalyse fehlgeschlagen (%s) – Sprecher nur über die Lippen.", exc)
+
     assign_tracks(frames)
+    stitch_tracks(frames)
     samples, cuts = choose_speaker(
-        frames, speech, switch_after=cfg.speaker_switch_seconds, min_shot=cfg.min_shot_seconds
+        frames, speech, switch_after=cfg.speaker_switch_seconds, min_shot=cfg.min_shot_seconds,
+        phrases=phrases, turns=turns,
     )
     keyframes = smooth_track(samples, width, plan.crop_w, cfg.deadzone, cuts=cuts)
     with_mouth = any(f.mouth is not None for _, faces in frames for f in faces)
     plan.keyframes = keyframes
-    plan.mode = "speaker" if with_mouth else "face"
+    plan.mode = ("voice" if turns else "speaker") if with_mouth else "face"
     log.info("Gesichtstracking (%s): %d/%d Samples mit Gesicht, %d Sprecherwechsel, %d Keyframes.",
              plan.mode, hits, len(frames), len(cuts), len(keyframes))
     return plan

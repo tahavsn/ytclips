@@ -147,3 +147,37 @@ def test_hook_is_clamped_to_clip_duration_and_can_be_disabled():
 def test_overlong_hook_line_is_scaled_down():
     event = hook_event("Donaudampfschifffahrtsgesellschaftskapitänsmütze", HookTitleConfig())
     assert "\\fscx" in event
+
+
+from ytclips.hookcard import split_emoji  # noqa: E402
+from ytclips.subtitles import punctuate_title  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    "title,expected",
+    [
+        ("Ist Vibe Coding echtes Programmieren", "Ist Vibe Coding echtes Programmieren?"),
+        ("Warum KI-Flyer niemand mehr lesen kann 🤯", "Warum KI-Flyer niemand mehr lesen kann? 🤯"),
+        ("Die KI hat mich angelogen 😳🤖", "Die KI hat mich angelogen! 😳🤖"),
+        ("Handwerk wird bald irrelevant.", "Handwerk wird bald irrelevant!"),
+        ("Why nobody reads AI flyers", "Why nobody reads AI flyers?"),
+        ("Schon fertig?! 🔥", "Schon fertig?! 🔥"),
+        ("Der größte Fehler beim …", "Der größte Fehler beim …"),
+        ("Wahnsinn!", "Wahnsinn!"),
+    ],
+)
+def test_punctuate_title(title, expected):
+    assert punctuate_title(title) == expected
+
+
+def test_clean_title_can_keep_emojis():
+    assert clean_title('„Das ändert alles 🔥"', keep_emoji=True) == "Das ändert alles 🔥"
+
+
+def test_split_emoji_keeps_zwj_sequences_together():
+    assert split_emoji("KI 👩‍💻 ist da 🇩🇪!") == [("KI ", False), ("👩‍💻", True), (" ist da ", False),
+                                                  ("🇩🇪", True), ("!", False)]
+
+
+def test_hook_event_adds_punctuation():
+    assert "Ist das echt?" in hook_event("Ist das echt", HookTitleConfig())

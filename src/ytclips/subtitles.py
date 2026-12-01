@@ -5,7 +5,8 @@ Pro Wort entsteht ein Dialogue-Event, in dem genau dieses Wort hervorgehoben ist
 so springt das Highlight synchron zur Sprache von Wort zu Wort.
 
 Zusätzlich kann der generierte Titel als Hook-Überschrift in den ersten Sekunden
-oben im Bild eingeblendet werden (eigener Style "Hook", siehe `hook_event`).
+oben im Bild eingeblendet werden. Normalerweise als Bild mit Farb-Emojis (siehe
+`hookcard`); ohne Pillow/Schrift als eigener ASS-Style "Hook" (siehe `hook_event`).
 """
 
 from __future__ import annotations
@@ -47,6 +48,14 @@ def hex_to_ass(color: str, alpha: int = 0) -> str:
         raise ValueError(f"Ungültige Farbe: {color!r}")
     r, g, b = s[0:2], s[2:4], s[4:6]
     return f"&H{alpha:02X}{b}{g}{r}".upper()
+
+
+def hex_rgb(color: str) -> tuple[int, int, int]:
+    """'#RRGGBB' -> (r, g, b)."""
+    s = color.lstrip("#")
+    if len(s) != 6:
+        raise ValueError(f"Ungültige Farbe: {color!r}")
+    return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
 
 
 def format_time(seconds: float) -> str:
@@ -154,14 +163,47 @@ def _page_text(page: Page, active: int, cfg: SubtitleConfig) -> str:
 _UNRENDERABLE = re.compile("[\U00010000-\U0010FFFF\u2600-\u27BF\uFE0F\u200D]")
 
 
-def clean_title(text: str) -> str:
-    """Entfernt Emojis, Anführungszeichen außen und doppelte Leerzeichen."""
-    text = _UNRENDERABLE.sub("", text)
+# Fragewörter am Satzanfang (de/en) – für das automatische "?" am Titelende
+_QUESTION_START = re.compile(
+    r"^(warum|wieso|weshalb|weswegen|wie|was|wer|wen|wem|wessen|wo|woher|wohin|wann|welche[rsmn]?|"
+    r"wozu|womit|wofür|worüber|ob|kann|kannst|können|könnte|ist|sind|bist|war|waren|wird|werden|"
+    r"wirst|muss|musst|müssen|hat|hast|haben|darf|darfst|dürfen|soll|sollte|sollten|gibt|macht|"
+    r"brauchen|brauchst|braucht|lohnt|stimmt|why|how|what|who|whom|whose|where|when|which|is|are|"
+    r"was|were|can|could|do|does|did|should|would|will|has|have|had|may|might|must)\b",
+    re.IGNORECASE,
+)
+_TRAILING_EMOJI = re.compile(r"(?:\s*[\U00010000-\U0010FFFF\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF\uFE0F\u200D])+$")
+
+
+def clean_title(text: str, keep_emoji: bool = False) -> str:
+    """Entfernt (optional) Emojis, Anführungszeichen außen und doppelte Leerzeichen."""
+    if not keep_emoji:
+        text = _UNRENDERABLE.sub("", text)
     text = " ".join(text.split())
     return text.strip(" \"'„“”‚‘’«»")
 
 
-def wrap_title(text: str, max_chars: int, max_lines: int) -> list[str]:
+def punctuate_title(text: str) -> str:
+    """Sorgt für ein knackiges Satzzeichen am Ende: "?" bei Fragen, sonst "!".
+
+    Steht schon "?", "!" oder "…" am Ende, bleibt alles, wie es ist; ein Punkt wird zum "!".
+    Emojis am Ende bleiben hinter dem Satzzeichen ("Ist das echt? 🤔").
+    """
+    m = _TRAILING_EMOJI.search(text)
+    body, tail = (text[: m.start()], text[m.start():]) if m else (text, "")
+    body = body.rstrip()
+    if not body or body[-1] in "?!…":
+        return text
+    if body.endswith("..."):
+        return text
+    body = body.rstrip(".:;,–- ")
+    if not body:
+        return text
+    mark = "?" if _QUESTION_START.match(body) else "!"
+    return body + mark + tail
+
+
+def wrap_title(text: str, max_chars: int, max_lines: int, measure=len) -> list[str]:
     """Bricht den Titel in möglichst gleich lange Zeilen um.
 
     Gesucht wird die kleinste Zeilenzahl, bei der jede Zeile <= max_chars ist. Passt das
@@ -175,14 +217,14 @@ def wrap_title(text: str, max_chars: int, max_lines: int) -> list[str]:
     def greedy(width: int) -> list[str]:
         lines: list[str] = []
         for w in words:
-            if lines and len(lines[-1]) + 1 + len(w) <= width:
+            if lines and measure(lines[-1]) + 1 + measure(w) <= width:
                 lines[-1] += " " + w
             else:
                 lines.append(w)
         return lines
 
-    total = len(text)
-    longest = max(len(w) for w in words)
+    total = measure(text)
+    longest = max(measure(w) for w in words)
     lines_needed = min(max_lines, max(1, math.ceil(total / max_chars)))
     # Zielbreite für ausgeglichene Zeilen, dann so lange verbreitern, bis es passt
     width = max(longest, math.ceil(total / lines_needed))
@@ -209,7 +251,7 @@ def _hook_style_line(hook: HookTitleConfig, sub: SubtitleConfig) -> str:
 
 def hook_event(title: str, hook: HookTitleConfig, width: int = 1080, duration: float | None = None) -> str | None:
     """Dialogue-Event für die Hook-Überschrift (oben mittig, mit Ein-/Ausblendung)."""
-    text = clean_title(title)
+    text = punctuate_title(clean_title(title))
     if hook.uppercase:
         text = text.upper()
     lines = wrap_title(text, hook.max_chars_per_line, hook.max_lines)

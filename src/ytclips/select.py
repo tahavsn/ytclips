@@ -71,8 +71,12 @@ end_id das letzte Segment des Clips (inklusive). Clips dürfen sich nicht übers
 
 Felder:
 - title: Die Überschrift, die in den ersten Sekunden groß oben im Video eingeblendet wird.
-  Kurz und neugierig machend (ideal 25–45, höchstens 55 Zeichen), passt zum Inhalt des Clips,
-  keine Emojis, keine Hashtags, keine Anführungszeichen. Sprache: siehe Anfrage.
+  Kurz, emotional und neugierig machend (ideal 25–45, höchstens 55 Zeichen ohne Emojis), passt
+  zum Inhalt des Clips. Ende mit "?", wenn der Titel eine Frage ist, sonst mit "!" (bei
+  überraschenden Fragen auch "?!"). Danach 1–2 passende Emojis, die die Stimmung treffen
+  (z. B. 🤯 😳 😂 🔥 🤖 💸 👀) – nicht beliebig, nicht mehr als zwei. Keine Hashtags, keine
+  Anführungszeichen. Beispiele: "Ist Vibe Coding echtes Programmieren? 🤔", "Die KI hat mich
+  komplett angelogen! 😳". Sprache: siehe Anfrage.
 - hook: der Einstieg bzw. die Kernaussage des Clips in einem Satz (Sprache wie title).
 - reason: kurze Begründung der Auswahl auf Deutsch.
 - topic: das Thema des Abschnitts in wenigen Wörtern auf Deutsch.

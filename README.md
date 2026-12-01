@@ -25,7 +25,7 @@ Podcasts und lange Videos.
   Clips, wie die Themen hergeben – du musst die Anzahl nicht vorher kennen. Lange Videos werden in
   überlappenden Abschnitten analysiert, damit auch mehrstündige Podcasts zuverlässig funktionieren
 - **Hook-Überschrift**: der generierte Titel wird in den ersten 5 Sekunden oben im Video eingeblendet –
-  innerhalb der Safe Zone von TikTok, Reels und Shorts
+  mit „?“ oder „!“ und passenden Farb-Emojis, innerhalb der Safe Zone von TikTok, Reels und Shorts
 - **Sprechererkennung** mit MediaPipe: die Kamera folgt der Person, **die gerade spricht** – erkannt an der
   Lippenbewegung während gesprochener Wörter. Bei Podcast-Runden mit mehreren Personen wird wie bei einer
   Bildregie hart auf den neuen Sprecher geschnitten (mit Hysterese, damit kurze Einwürfe keinen Schnitt
@@ -146,7 +146,13 @@ Mit `--selector heuristic` (offline) gibt es keine Themenerkennung – dort wird
 
 Jeder Clip bekommt den generierten Titel als Überschrift für die ersten 5 Sekunden oben im Bild
 (schwarze Schrift auf weißer Fläche, mit Ein-/Ausblendung). Claude schreibt den Titel direkt in der
-Untertitelsprache und als kurze, neugierig machende Zeile ohne Emojis.
+Untertitelsprache als kurze, neugierig machende Zeile – mit „?“ bei Fragen, sonst „!“, und ein bis zwei
+passenden Emojis am Ende („Ist Vibe Coding echtes Programmieren? 🤔“). Fehlt das Satzzeichen, wird es
+automatisch ergänzt.
+
+Weil libass keine Farb-Emojis zeichnen kann, wird die Überschrift mit Pillow als Bild gerendert
+(Untertitelschrift + „Apple Color Emoji“ bzw. „Noto Color Emoji“) und beim Export eingeblendet. Ist
+keine passende Schrift zu finden, kommt die Überschrift wie früher aus der ASS-Datei – ohne Emojis.
 
 Die Standardposition liegt in der **Safe Zone** aller drei Plattformen: unterhalb der oberen ~250 px
 (Tabs, Suche, Kamera-Icon) und mit Seitenrand, sodass weder die Aktions-Buttons rechts noch die
@@ -242,7 +248,8 @@ Segment auf mehrere kurze „Seiten“ verteilt.
 | `translate.py` | Batches nummerierter Segmente → Claude (Structured Outputs). Fehlende Zeilen werden nachgefragt. Die Wortzeiten der Übersetzung werden auf die Sprechintervalle des Originals verteilt |
 | `select.py` | Claude wählt Clips über **Segment-ids**, damit jeder Schnitt auf einer Segmentgrenze liegt – im Auto-Modus pro Thema. Lange Transkripte werden in überlappende Abschnitte zerlegt. `parse_selection` validiert, zieht Start/Ende auf Satzgrenzen, korrigiert die Länge und filtert Überlappungen |
 | `crop.py` | MediaPipe-Gesichtserkennung mit 8 fps (plus Kacheln für kleine Gesichter in Totalen), FaceLandmarker misst die Mundöffnung jedes Gesichts. Gesichter werden zu Tracks verbunden; wer während Sprache die Lippen am stärksten bewegt, bekommt die Kamera. Danach Median-Glättung und Deadzone-Kamera → zeitabhängige ffmpeg-`crop`-Expression |
-| `subtitles.py` | Wörter → Seiten (≤ 2 Zeilen) → ein ASS-Event pro Wort mit hervorgehobenem aktivem Wort; dazu die Hook-Überschrift als eigener Style oben |
+| `subtitles.py` | Wörter → Seiten (≤ 2 Zeilen) → ein ASS-Event pro Wort mit hervorgehobenem aktivem Wort; Fallback für die Hook-Überschrift als eigener Style oben |
+| `hookcard.py` | rendert die Hook-Überschrift mit Farb-Emojis als PNG (Pillow), das `export.py` mit Fade einblendet |
 | `export.py` | ein ffmpeg-Durchlauf: Schnitt, Crop, Skalierung auf 1080×1920, Untertitel einbrennen, Encoding |
 | `pipeline.py` | verbindet alles, nutzt den Cache in `.cache/ytclips/<video-id>/` |
 

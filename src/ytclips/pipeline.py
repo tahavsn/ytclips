@@ -11,7 +11,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from . import crop, download, export, select, subtitles, transcribe, translate
+from . import crop, download, export, hookcard, select, subtitles, transcribe, translate
 from .cache import Cache, fingerprint
 from .config import Settings
 from .models import ClipCandidate, ClipResult, Transcript
@@ -109,11 +109,17 @@ def run(
         plan = crop.plan_crop(video.path, clip.start, clip.end, info["width"], info["height"], settings.crop,
                               settings.cache_dir, speech=speech)
         words = subtitles.clip_words(subtitle_transcript, clip.start, clip.end)
+        # Hook-Überschrift bevorzugt als Bild (Farb-Emojis), sonst in der ASS-Datei
+        card = None
+        if settings.hook_title.enabled and clip.title:
+            card = hookcard.render_card(clip.title, settings.hook_title, settings.subtitles,
+                                        settings.cache_dir / "hooks" / f"{video.id}_{stem}.png",
+                                        settings.export.width, clip.duration)
         ass_path = subtitles.write_ass(out_dir / f"{stem}.ass", words, settings.subtitles,
                                        settings.export.width, settings.export.height, clip.duration,
-                                       title=clip.title, hook=settings.hook_title)
+                                       title=None if card else clip.title, hook=settings.hook_title)
         mp4 = export.render_clip(video.path, out_dir / f"{stem}.mp4", clip.start, clip.end, plan, ass_path,
-                                 settings.export, settings.subtitles, info["has_audio"])
+                                 settings.export, settings.subtitles, info["has_audio"], hook_card=card)
         results.append(
             ClipResult(
                 index=i,
